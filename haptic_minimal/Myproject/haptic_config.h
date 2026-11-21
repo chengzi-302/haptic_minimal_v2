@@ -1,0 +1,72 @@
+#ifndef HAPTIC_CONFIG_H
+#define HAPTIC_CONFIG_H
+
+#include "controller.h"
+
+/* Confirm that the board exposes PB10/TX and PB11/RX before enabling USART3. */
+#define HAPTIC_ENABLE_USART3 0
+#define HAPTIC_COMMISSIONED 0
+
+/* Optional fixture calibration build. Configure a verified cap and pulse length. */
+#define HAPTIC_BENCH_PWM_MAX_PERMILLE 0
+#define HAPTIC_BENCH_PULSE_MS 0
+
+#if HAPTIC_COMMISSIONED && (!HAPTIC_ENABLE_USART3 || HAPTIC_BENCH_PWM_MAX_PERMILLE)
+#error Commissioned control requires USART3 and excludes manual calibration PWM.
+#endif
+#if HAPTIC_ENABLE_USART3 && HAPTIC_BENCH_PWM_MAX_PERMILLE
+#error The fixture PWM build excludes serial control.
+#endif
+#if HAPTIC_BENCH_PWM_MAX_PERMILLE > 1000 || (HAPTIC_BENCH_PWM_MAX_PERMILLE && !HAPTIC_BENCH_PULSE_MS)
+#error Invalid bench PWM cap or pulse length.
+#endif
+
+#define HAPTIC_SAMPLE_MS 5U
+#define HAPTIC_TELEMETRY_MS 20U
+/* Replace the rail-only checks with measured valid ADC bounds during calibration. */
+#define HAPTIC_ADC_MIN_COUNT 1U
+#define HAPTIC_ADC_MAX_COUNT 4094U
+
+/* Append measured {shaft torque N.m, normalized PWM duty} points in ascending order. */
+static const CtFeedforwardPoint brake_curve[] = {
+    {0.0f, 0.0f}
+};
+
+/* Zero-valued limits and scale factors below are missing commissioning values. */
+static const CtConfig haptic_config = {
+    .commissioned = HAPTIC_COMMISSIONED != 0,
+    .torque_zero = 0.0f,
+    .torque_nm_per_count = 0.0f,
+    .torque_limit_nm = 0.0f,
+    .angle_zero_deg = 0.0f,
+    .angle_min_deg = 0.0f,
+    .angle_max_deg = 0.0f,
+    .angle_sign = 1,
+    .torque_alpha = 0.2f,
+    .speed_alpha = 0.2f,
+    .speed_limit_dps = 0.0f,
+    .input_on_nm = 0.0f,
+    .input_off_nm = 0.0f,
+    .deadband_nm = 0.0f,
+    .still_dps = 0.0f,
+    .target_margin_nm = 0.0f,
+    .feedback_a_per_nm_s = 0.0f,
+    /* Simulation-tuned starting point; re-check on the bench before enabling. */
+    .kp_a_per_nm = 0.05f,
+    .lock_slip_deg = 1.5f,
+    .creep_step_nm = 0.5f,
+    .creep_a = 0.05f,
+    .initial_a = 0.0f,
+    .max_a = 0.0f,
+    .current_at_10v_a = 0.0f,
+    .max_target_nm = 0.0f,
+    .rise_a_s = 0.0f,
+    .fall_a_s = 0.0f,
+    .sample_timeout_ms = 50,
+    .link_timeout_ms = 300,
+    .max_step_ms = 20,
+    .stall_ms = 1000,
+    .feedforward = brake_curve,
+    .feedforward_count = sizeof(brake_curve) / sizeof(brake_curve[0])
+};
+#endif

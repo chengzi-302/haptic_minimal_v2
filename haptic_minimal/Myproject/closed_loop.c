@@ -1,0 +1,347 @@
+#include "closed_loop.h"
+#include "angle.h"
+#include "haptic_config.h"
+#include "pwm_control.h"
+#include "torque.h"
+#include <math.h>
+#include <string.h>
+#if HAPTIC_ENABLE_USART3
+#include "link.h"
+#endif
+
+/* Watch diagnostics. Check status alongside the last successful sample. */
+volatile AngleSample angle_sample;
+volatile TorqueSample torque_sample;
+volatile HAL_StatusTypeDef angle_status = HAL_ERROR;
+volatile HAL_StatusTypeDef torque_status = HAL_ERROR;
+volatile HAL_StatusTypeDef pwm_status = HAL_ERROR;
+volatile float torque_zero_adc_counts = TORQUE_ZERO_ADC_COUNTS;
+volatile uint16_t applied_pwm_permille;
+volatile uint32_t closed_loop_faults;
+
+static Controller ctrl;
+static bool angle_ready, torque_ready;
+static uint32_t last_sample_ms;
+static uint16_t active_pwm;
+
+#if HAPTIC_BENCH_PWM_MAX_PERMILLE
+volatile uint16_t bench_pwm_request;
+volatile bool bench_abort;
+static uint32_t bench_started_ms;
+#endif
+
+static bool write_pwm(float duty)
+{
+    if (!isfinite(duty) || duty < 0.0f || duty > 1.0f) {
+        return false;
+    }
+    uint16_t permille = (uint16_t)(duty * 1000.0f + 0.5f);
+    if (permille != active_pwm || pwm_status != HAL_OK) {
+        pwm_status = PwmControl_SetDutyPermille(permille);
+        active_pwm = pwm_status == HAL_OK ? permille : 0;
+        applied_pwm_permille = active_pwm;
+    }
+    return pwm_status == HAL_OK;
+}
+
+static bool read_sensors(uint32_t *now)
+{
+    AngleSample angle = {0};
+    TorqueSample torque = {0};
+    if (angle_ready) {
+        angle_status = Angle_Read(&angle);
+        if (angle_status == HAL_OK) {
+            angle_sample = angle;
+        }
+    }
+    if (torque_ready) {
+        if (!HAPTIC_COMMISSIONED) {
+            torque_status = Torque_SetZeroCounts(torque_zero_adc_counts);
+        }
+        if (torque_status == HAL_OK || HAPTIC_COMMISSIONED) {
+            torque_status = Torque_Read(&torque);
+            if (torque_status == HAL_OK) {
+                torque_sample = torque;
+            }
+        }
+    }
+    *now = HAL_GetTick();
+    bool valid = angle_status == HAL_OK && torque_status == HAL_OK &&
+                 torque.raw_counts >= HAPTIC_ADC_MIN_COUNT &&
+                 torque.raw_counts <= HAPTIC_ADC_MAX_COUNT;
+    if (HAPTIC_COMMISSIONED && !(ctrl.faults & ERR_CONFIG)) {
+        ct_sample(&ctrl, *now, torque.raw_counts, angle.raw_counts, valid);
+    }
+    return valid;
+}
+
+#if HAPTIC_ENABLE_USART3
+#define RX_CAP 512U
+#define TX_SLOTS 8U
+#define TX_CAP 384U
+
+static UART_HandleTypeDef uart;
+static RobotLink link_state;
+volatile HAL_StatusTypeDef link_uart_status = HAL_ERROR;
+static uint8_t rx_byte, rx_data[RX_CAP];
+static volatile uint16_t rx_head, rx_tail;
+static volatile bool rx_overflow, uart_failed, tx_busy;
+static struct { char data[TX_CAP]; uint16_t length; } tx[TX_SLOTS];
+static volatile uint8_t tx_head, tx_tail;
+static uint32_t last_telemetry_ms;
+
+static bool session_seed(uint32_t *seed)
+{
+    __HAL_RCC_RNG_CLK_ENABLE();
+    RNG->CR = RNG_CR_RNGEN;
+    uint32_t start = HAL_GetTick();
+    bool ready = false;
+    do {
+        uint32_t status = RNG->SR;
+        if (status & (RNG_SR_SECS | RNG_SR_CECS | RNG_SR_SEIS | RNG_SR_CEIS)) {
+            break;
+        }
+        if (status & RNG_SR_DRDY) {
+            *seed = RNG->DR;
+            ready = true;
+            break;
+        }
+    } while ((uint32_t)(HAL_GetTick() - start) < 10U);
+    RNG->CR = 0;
+    __HAL_RCC_RNG_CLK_DISABLE();
+    return ready;
+}
+
+static bool init_uart(void)
+{
+    uint32_t seed;
+    if (!session_seed(&seed)) {
+        return false;
+    }
+    link_init(&link_state, seed);
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_USART3_CLK_ENABLE();
+    GPIO_InitTypeDef gpio = {0};
+    gpio.Pin = GPIO_PIN_10 | GPIO_PIN_11;
+    gpio.Mode = GPIO_MODE_AF_PP;
+    gpio.Pull = GPIO_PULLUP;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    gpio.Alternate = GPIO_AF7_USART3;
+    HAL_GPIO_Init(GPIOB, &gpio);
+
+    uart.Instance = USART3;
+    uart.Init.BaudRate = 115200;
+    uart.Init.WordLength = UART_WORDLENGTH_8B;
+    uart.Init.StopBits = UART_STOPBITS_1;
+    uart.Init.Parity = UART_PARITY_NONE;
+    uart.Init.Mode = UART_MODE_TX_RX;
+    uart.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+    uart.Init.OverSampling = UART_OVERSAMPLING_16;
+    link_uart_status = HAL_UART_Init(&uart);
+    if (link_uart_status != HAL_OK) {
+        return false;
+    }
+    link_uart_status = HAL_UART_Receive_IT(&uart, &rx_byte, 1);
+    if (link_uart_status != HAL_OK) {
+        return false;
+    }
+    HAL_NVIC_SetPriority(USART3_IRQn, 5, 0);
+    HAL_NVIC_EnableIRQ(USART3_IRQn);
+    return true;
+}
+
+void USART3_IRQHandler(void)
+{
+    HAL_UART_IRQHandler(&uart);
+}
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *handle)
+{
+    if (handle != &uart) {
+        return;
+    }
+    uint16_t next = (uint16_t)((rx_head + 1U) % RX_CAP);
+    if (next == rx_tail) {
+        rx_overflow = true;
+    } else {
+        rx_data[rx_head] = rx_byte;
+        __DMB();
+        rx_head = next;
+    }
+    if (HAL_UART_Receive_IT(handle, &rx_byte, 1) != HAL_OK) {
+        uart_failed = true;
+    }
+}
+
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *handle)
+{
+    if (handle == &uart) {
+        tx_tail = (uint8_t)((tx_tail + 1U) % TX_SLOTS);
+        __DMB();
+        tx_busy = false;
+    }
+}
+
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *handle)
+{
+    if (handle == &uart) {
+        uart_failed = true;
+    }
+}
+
+static bool send_frame(const char *frame)
+{
+    size_t length = strlen(frame);
+    uint8_t next = (uint8_t)((tx_head + 1U) % TX_SLOTS);
+    if (length >= TX_CAP || next == tx_tail) {
+        return false;
+    }
+    memcpy(tx[tx_head].data, frame, length);
+    tx[tx_head].length = (uint16_t)length;
+    __DMB();
+    tx_head = next;
+    return true;
+}
+
+static void service_tx(void)
+{
+    if (!tx_busy && tx_tail != tx_head) {
+        tx_busy = true;
+        if (HAL_UART_Transmit_IT(&uart, (uint8_t *)tx[tx_tail].data,
+                                tx[tx_tail].length) != HAL_OK) {
+            uart_failed = true;
+        }
+    }
+}
+
+static void service_rx_fault(uint32_t now)
+{
+    HAL_NVIC_DisableIRQ(USART3_IRQn);
+    link_overflow(&link_state, &ctrl);
+    ct_step(&ctrl, now, write_pwm);
+    link_uart_status = HAL_UART_Abort(&uart);
+    __HAL_UART_CLEAR_OREFLAG(&uart);
+    rx_tail = rx_head;
+    tx_tail = tx_head;
+    tx_busy = false;
+    rx_overflow = false;
+    uart_failed = false;
+    HAL_NVIC_ClearPendingIRQ(USART3_IRQn);
+    if (link_uart_status == HAL_OK) {
+        link_uart_status = HAL_UART_Receive_IT(&uart, &rx_byte, 1);
+    }
+    if (link_uart_status == HAL_OK) {
+        HAL_NVIC_EnableIRQ(USART3_IRQn);
+    }
+}
+
+static void poll_link(uint32_t now)
+{
+    if (link_uart_status != HAL_OK) {
+        return;
+    }
+    if (rx_overflow || uart_failed) {
+        service_rx_fault(now);
+        return;
+    }
+    for (unsigned count = 0; count < 128U && rx_tail != rx_head; ++count) {
+        if (rx_overflow || uart_failed) {
+            break;
+        }
+        __DMB();
+        uint8_t byte = rx_data[rx_tail];
+        rx_tail = (uint16_t)((rx_tail + 1U) % RX_CAP);
+        link_byte(&link_state, &ctrl, now, byte, send_frame);
+        if (link_state.pending) {
+            ct_step(&ctrl, now, write_pwm);
+            link_after_step(&link_state, &ctrl, send_frame);
+        }
+    }
+    if ((uint32_t)(now - last_telemetry_ms) >= HAPTIC_TELEMETRY_MS) {
+        last_telemetry_ms = now;
+        unsigned count = (unsigned)((tx_head + TX_SLOTS - tx_tail) % TX_SLOTS);
+        if (count < 3U) {
+            link_telemetry(&link_state, &ctrl, now, send_frame);
+        }
+    }
+    service_tx();
+    if (rx_overflow || uart_failed) {
+        service_rx_fault(HAL_GetTick());
+    }
+}
+#endif
+
+bool ClosedLoop_Init(void)
+{
+    pwm_status = PwmControl_Init();
+    if (pwm_status != HAL_OK) {
+        return false;
+    }
+    ct_init(&ctrl, &haptic_config);
+    if (HAPTIC_COMMISSIONED &&
+        (HAPTIC_ADC_MIN_COUNT < 1U || HAPTIC_ADC_MAX_COUNT > 4094U ||
+         HAPTIC_ADC_MIN_COUNT >= HAPTIC_ADC_MAX_COUNT ||
+         haptic_config.torque_zero <= HAPTIC_ADC_MIN_COUNT ||
+         haptic_config.torque_zero >= HAPTIC_ADC_MAX_COUNT ||
+         haptic_config.angle_min_deg <= -180.0f || haptic_config.angle_max_deg >= 180.0f ||
+         haptic_config.speed_limit_dps * (float)haptic_config.sample_timeout_ms >= 180000.0f)) {
+        ct_trip(&ctrl, ERR_CONFIG);
+    }
+    angle_status = Angle_Init();
+    angle_ready = angle_status == HAL_OK;
+    torque_status = Torque_Init();
+    torque_ready = torque_status == HAL_OK;
+    if (HAPTIC_COMMISSIONED && torque_ready) {
+        torque_nm_per_count = haptic_config.torque_nm_per_count;
+        torque_zero_adc_counts = haptic_config.torque_zero;
+        torque_status = Torque_SetZeroCounts(haptic_config.torque_zero);
+        torque_ready = torque_status == HAL_OK;
+    }
+#if HAPTIC_ENABLE_USART3
+    if (!init_uart()) {
+        ct_trip(&ctrl, ERR_RX);
+    }
+#endif
+    closed_loop_faults = ctrl.faults;
+    return true;
+}
+
+void ClosedLoop_Poll(void)
+{
+    uint32_t now = HAL_GetTick();
+#if !HAPTIC_BENCH_PWM_MAX_PERMILLE
+    /* Enforce expiry before handling a sample or late command. */
+    ct_step(&ctrl, now, write_pwm);
+#else
+    if (bench_abort || (active_pwm && (uint32_t)(now - bench_started_ms) >= HAPTIC_BENCH_PULSE_MS)) {
+        (void)write_pwm(0.0f);
+        bench_pwm_request = 0;
+        bench_abort = false;
+    }
+#endif
+    if ((uint32_t)(now - last_sample_ms) >= HAPTIC_SAMPLE_MS) {
+        bool valid = read_sensors(&now);
+        last_sample_ms = now;
+#if HAPTIC_BENCH_PWM_MAX_PERMILLE
+        uint16_t request = bench_pwm_request;
+        bench_pwm_request = 0;
+        if (!valid || bench_abort) {
+            (void)write_pwm(0.0f);
+            bench_abort = false;
+        } else if (!active_pwm && request > 0 && request <= HAPTIC_BENCH_PWM_MAX_PERMILLE) {
+            bench_started_ms = now;
+            (void)write_pwm((float)request / 1000.0f);
+        }
+#else
+        (void)valid;
+        ct_step(&ctrl, now, write_pwm);
+#endif
+    }
+#if HAPTIC_ENABLE_USART3
+    poll_link(now);
+    if (ctrl.state == CT_FAULT) {
+        ct_step(&ctrl, HAL_GetTick(), write_pwm);
+    }
+#endif
+    closed_loop_faults = ctrl.faults;
+}
