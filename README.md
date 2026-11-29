@@ -2,7 +2,7 @@
 
 一台用于腕力对抗训练/竞赛的机电装置：测量施加在手柄上的力矩和转角，用磁粉制动器提供可编程的阻力，通过串口接受上位机的目标力矩并回传状态。
 
-当前处于**未标定**状态：默认固件只采集传感器、保持 PWM 输出为低，闭环需要填入实测标定值后才能启用。
+当前处于**未标定**状态。固件启动后将 PA6 置高，向板上的反相转换电路请求 0 V。可在台架上通过 Keil Watch 手动设置输出。闭环需要填入实测标定值后才能启用。
 
 ## 硬件构成
 
@@ -11,7 +11,7 @@
 | 主控 | STM32F405RGTx，168 MHz | `Core/` |
 | 力矩采集 | 应变桥 + AD8221 仪表放大，PC4 / ADC2_IN14 | `Myproject/torque.c` |
 | 角度编码 | TLE5012B 磁编码器，SPI2（PB12–PB15） | `Myproject/angle.c` |
-| 阻力输出 | 磁粉制动器，TIM3_CH1 / PA6，10 kHz 中心对齐 PWM | `Myproject/pwm_control.c` |
+| 阻力输出 | 磁粉制动器，TIM3_CH1 / PA6，10 kHz 低电平有效 PWM | `Myproject/pwm_control.c` |
 | 上位机链路 | USART3（PB10/PB11），115200 8N1，CRC-16 校验帧 | `Myproject/link.c` |
 
 力矩通道的电路与标定方法见 [torque_circuit_calibration.md](haptic_minimal/torque_circuit_calibration.md)。

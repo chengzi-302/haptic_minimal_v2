@@ -19,7 +19,7 @@ static void ConfigurePwmPin(uint32_t mode)
     GPIO_InitTypeDef pins = {0};
 
     pins.Mode = mode;
-    pins.Pull = GPIO_PULLDOWN;
+    pins.Pull = GPIO_PULLUP;
     pins.Speed = GPIO_SPEED_FREQ_LOW;
     pins.Alternate = GPIO_AF2_TIM3;
     pins.Pin = PWM_OUTPUT_PIN;
@@ -29,6 +29,12 @@ static void ConfigurePwmPin(uint32_t mode)
 void PwmControl_Stop(void)
 {
     GPIO_InitTypeDef pins = {0};
+
+    /* The board's analog output is zero when PA6 is high. Set the GPIO
+     * output latch first so switching away from TIM3 does not drive it low. */
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    HAL_GPIO_WritePin(GPIOA, PWM_OUTPUT_PIN, GPIO_PIN_SET);
+    ConfigurePwmPin(GPIO_MODE_OUTPUT_PP);
 
     if (__HAL_RCC_TIM3_IS_CLK_ENABLED())
     {
@@ -49,14 +55,11 @@ void PwmControl_Stop(void)
         TIM1->CCER = 0U;
     }
 
-    __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_GPIOB_CLK_ENABLE();
     HAL_GPIO_WritePin(GPIOB, PASSIVE_RELAY_PIN | ACTIVE_RELAY_PIN | BRAKE_LOW_PINS_B,
                       GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(GPIOA, PWM_OUTPUT_PIN | BRAKE_HIGH_PINS_A |
-                      AUX_MOTOR_PINS_A | BRAKE_LOW_PINS_A,
+    HAL_GPIO_WritePin(GPIOA, BRAKE_HIGH_PINS_A | AUX_MOTOR_PINS_A | BRAKE_LOW_PINS_A,
                       GPIO_PIN_RESET);
-    ConfigurePwmPin(GPIO_MODE_OUTPUT_PP);
 
     pins.Mode = GPIO_MODE_OUTPUT_PP;
     pins.Pull = GPIO_PULLDOWN;
@@ -81,7 +84,7 @@ HAL_StatusTypeDef PwmControl_Init(void)
     TIM3->ARR = PWM_COUNTER_TOP;
     TIM3->CR1 = TIM_CR1_CMS_0 | TIM_CR1_ARPE;
 
-    /* PWM mode 1, active high, with CCR1 preload for running duty changes. */
+    /* PWM mode 1 with CCR1 preload for running duty changes. */
     TIM3->CCMR1 = TIM_CCMR1_OC1M_1 | TIM_CCMR1_OC1M_2 | TIM_CCMR1_OC1PE;
     TIM3->CCR1 = 0U;
     TIM3->EGR = TIM_EGR_UG;
@@ -115,7 +118,7 @@ HAL_StatusTypeDef PwmControl_SetDutyPermille(uint16_t duty)
               PWM_FULL_DUTY;
     if (duty == PWM_FULL_DUTY)
     {
-        /* CCR1 above ARR keeps PA6 continuously high at 100% duty. */
+        /* CCR1 above ARR keeps active-low PA6 continuously low at full scale. */
         compare = PWM_COUNTER_TOP + 1U;
     }
     TIM3->CCR1 = compare;
@@ -128,7 +131,7 @@ HAL_StatusTypeDef PwmControl_SetDutyPermille(uint16_t duty)
         TIM3->CNT = 0U;
         TIM3->EGR = TIM_EGR_UG;
         TIM3->SR = 0U;
-        TIM3->CCER = TIM_CCER_CC1E;
+        TIM3->CCER = TIM_CCER_CC1E | TIM_CCER_CC1P;
         ConfigurePwmPin(GPIO_MODE_AF_PP);
         SET_BIT(TIM3->CR1, TIM_CR1_CEN);
         pwm_running = 1U;

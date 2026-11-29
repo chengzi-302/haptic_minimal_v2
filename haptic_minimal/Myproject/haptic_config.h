@@ -3,13 +3,13 @@
 
 #include "controller.h"
 
-/* Confirm that the board exposes PB10/TX and PB11/RX before enabling USART3. */
+/* USART3 command link uses PB10/TX and PB11/RX. Torque streaming uses PB10 only. */
 #define HAPTIC_ENABLE_USART3 0
+#define HAPTIC_ENABLE_TORQUE_STREAM 1
 #define HAPTIC_COMMISSIONED 0
 
-/* Optional fixture calibration build. Configure a verified cap and pulse length. */
-#define HAPTIC_BENCH_PWM_MAX_PERMILLE 0
-#define HAPTIC_BENCH_PULSE_MS 0
+/* Manual PWM signal check with brake power disconnected. Set to 0 to disable. */
+#define HAPTIC_BENCH_PWM_MAX_PERMILLE 1000
 
 #if HAPTIC_COMMISSIONED && (!HAPTIC_ENABLE_USART3 || HAPTIC_BENCH_PWM_MAX_PERMILLE)
 #error Commissioned control requires USART3 and excludes manual calibration PWM.
@@ -17,8 +17,11 @@
 #if HAPTIC_ENABLE_USART3 && HAPTIC_BENCH_PWM_MAX_PERMILLE
 #error The fixture PWM build excludes serial control.
 #endif
-#if HAPTIC_BENCH_PWM_MAX_PERMILLE > 1000 || (HAPTIC_BENCH_PWM_MAX_PERMILLE && !HAPTIC_BENCH_PULSE_MS)
-#error Invalid bench PWM cap or pulse length.
+#if HAPTIC_ENABLE_USART3 && HAPTIC_ENABLE_TORQUE_STREAM
+#error Select either USART3 command control or the torque stream.
+#endif
+#if HAPTIC_BENCH_PWM_MAX_PERMILLE > 1000
+#error Invalid manual PWM cap.
 #endif
 
 #define HAPTIC_SAMPLE_MS 5U

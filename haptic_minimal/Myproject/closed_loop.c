@@ -7,6 +7,8 @@
 #include <string.h>
 #if HAPTIC_ENABLE_USART3
 #include "link.h"
+#elif HAPTIC_ENABLE_TORQUE_STREAM
+#include <stdio.h>
 #endif
 
 /* Watch diagnostics. Check status alongside the last successful sample. */
@@ -25,9 +27,8 @@ static uint32_t last_sample_ms;
 static uint16_t active_pwm;
 
 #if HAPTIC_BENCH_PWM_MAX_PERMILLE
-volatile uint16_t bench_pwm_request;
-volatile bool bench_abort;
-static uint32_t bench_started_ms;
+/* Keil Watch setpoint: 0 requests zero analog output, 1000 requests full scale. */
+volatile uint16_t pwm_request_permille = 0;
 #endif
 
 static bool write_pwm(float duty)
@@ -44,7 +45,7 @@ static bool write_pwm(float duty)
     return pwm_status == HAL_OK;
 }
 
-static bool read_sensors(uint32_t *now)
+static void read_sensors(uint32_t *now)
 {
     AngleSample angle = {0};
     TorqueSample torque = {0};
@@ -72,15 +73,46 @@ static bool read_sensors(uint32_t *now)
     if (HAPTIC_COMMISSIONED && !(ctrl.faults & ERR_CONFIG)) {
         ct_sample(&ctrl, *now, torque.raw_counts, angle.raw_counts, valid);
     }
-    return valid;
 }
+
+#if HAPTIC_ENABLE_USART3 || HAPTIC_ENABLE_TORQUE_STREAM
+static UART_HandleTypeDef uart;
+static uint32_t last_telemetry_ms;
+
+static HAL_StatusTypeDef init_usart3(uint32_t mode, uint32_t pins)
+{
+    GPIO_InitTypeDef gpio = {0};
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_USART3_CLK_ENABLE();
+    gpio.Pin = pins;
+    gpio.Mode = GPIO_MODE_AF_PP;
+    gpio.Pull = GPIO_PULLUP;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    gpio.Alternate = GPIO_AF7_USART3;
+    HAL_GPIO_Init(GPIOB, &gpio);
+
+    uart.Instance = USART3;
+    uart.Init.BaudRate = 115200;
+    uart.Init.WordLength = UART_WORDLENGTH_8B;
+    uart.Init.StopBits = UART_STOPBITS_1;
+    uart.Init.Parity = UART_PARITY_NONE;
+    uart.Init.Mode = mode;
+    uart.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+    uart.Init.OverSampling = UART_OVERSAMPLING_16;
+    return HAL_UART_Init(&uart);
+}
+
+void USART3_IRQHandler(void)
+{
+    HAL_UART_IRQHandler(&uart);
+}
+#endif
 
 #if HAPTIC_ENABLE_USART3
 #define RX_CAP 512U
 #define TX_SLOTS 8U
 #define TX_CAP 384U
 
-static UART_HandleTypeDef uart;
 static RobotLink link_state;
 volatile HAL_StatusTypeDef link_uart_status = HAL_ERROR;
 static uint8_t rx_byte, rx_data[RX_CAP];
@@ -88,7 +120,6 @@ static volatile uint16_t rx_head, rx_tail;
 static volatile bool rx_overflow, uart_failed, tx_busy;
 static struct { char data[TX_CAP]; uint16_t length; } tx[TX_SLOTS];
 static volatile uint8_t tx_head, tx_tail;
-static uint32_t last_telemetry_ms;
 
 static bool session_seed(uint32_t *seed)
 {
@@ -119,25 +150,7 @@ static bool init_uart(void)
         return false;
     }
     link_init(&link_state, seed);
-    __HAL_RCC_GPIOB_CLK_ENABLE();
-    __HAL_RCC_USART3_CLK_ENABLE();
-    GPIO_InitTypeDef gpio = {0};
-    gpio.Pin = GPIO_PIN_10 | GPIO_PIN_11;
-    gpio.Mode = GPIO_MODE_AF_PP;
-    gpio.Pull = GPIO_PULLUP;
-    gpio.Speed = GPIO_SPEED_FREQ_LOW;
-    gpio.Alternate = GPIO_AF7_USART3;
-    HAL_GPIO_Init(GPIOB, &gpio);
-
-    uart.Instance = USART3;
-    uart.Init.BaudRate = 115200;
-    uart.Init.WordLength = UART_WORDLENGTH_8B;
-    uart.Init.StopBits = UART_STOPBITS_1;
-    uart.Init.Parity = UART_PARITY_NONE;
-    uart.Init.Mode = UART_MODE_TX_RX;
-    uart.Init.HwFlowCtl = UART_HWCONTROL_NONE;
-    uart.Init.OverSampling = UART_OVERSAMPLING_16;
-    link_uart_status = HAL_UART_Init(&uart);
+    link_uart_status = init_usart3(UART_MODE_TX_RX, GPIO_PIN_10 | GPIO_PIN_11);
     if (link_uart_status != HAL_OK) {
         return false;
     }
@@ -148,11 +161,6 @@ static bool init_uart(void)
     HAL_NVIC_SetPriority(USART3_IRQn, 5, 0);
     HAL_NVIC_EnableIRQ(USART3_IRQn);
     return true;
-}
-
-void USART3_IRQHandler(void)
-{
-    HAL_UART_IRQHandler(&uart);
 }
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *handle)
@@ -269,6 +277,30 @@ static void poll_link(uint32_t now)
         service_rx_fault(HAL_GetTick());
     }
 }
+#elif HAPTIC_ENABLE_TORQUE_STREAM
+volatile HAL_StatusTypeDef torque_uart_status = HAL_ERROR;
+
+static void poll_torque_stream(uint32_t now)
+{
+    /* The UART interrupt reads this buffer until the transfer completes. */
+    static char line[64];
+    if ((uint32_t)(now - last_telemetry_ms) < HAPTIC_TELEMETRY_MS ||
+        HAL_UART_GetState(&uart) != HAL_UART_STATE_READY) {
+        return;
+    }
+    last_telemetry_ms = now;
+
+    float torque_nm = torque_sample.torque_nm;
+    int length;
+    if (torque_status == HAL_OK && isfinite(torque_nm)) {
+        length = snprintf(line, sizeof(line), "TORQUE,%.3f\r\n", (double)torque_nm);
+    } else {
+        length = snprintf(line, sizeof(line), "TORQUE,NA\r\n");
+    }
+    if (length > 0 && (size_t)length < sizeof(line)) {
+        torque_uart_status = HAL_UART_Transmit_IT(&uart, (uint8_t *)line, (uint16_t)length);
+    }
+}
 #endif
 
 bool ClosedLoop_Init(void)
@@ -301,6 +333,12 @@ bool ClosedLoop_Init(void)
     if (!init_uart()) {
         ct_trip(&ctrl, ERR_RX);
     }
+#elif HAPTIC_ENABLE_TORQUE_STREAM
+    torque_uart_status = init_usart3(UART_MODE_TX, GPIO_PIN_10);
+    if (torque_uart_status == HAL_OK) {
+        HAL_NVIC_SetPriority(USART3_IRQn, 5, 0);
+        HAL_NVIC_EnableIRQ(USART3_IRQn);
+    }
 #endif
     closed_loop_faults = ctrl.faults;
     return true;
@@ -312,28 +350,21 @@ void ClosedLoop_Poll(void)
 #if !HAPTIC_BENCH_PWM_MAX_PERMILLE
     /* Enforce expiry before handling a sample or late command. */
     ct_step(&ctrl, now, write_pwm);
-#else
-    if (bench_abort || (active_pwm && (uint32_t)(now - bench_started_ms) >= HAPTIC_BENCH_PULSE_MS)) {
-        (void)write_pwm(0.0f);
-        bench_pwm_request = 0;
-        bench_abort = false;
-    }
 #endif
     if ((uint32_t)(now - last_sample_ms) >= HAPTIC_SAMPLE_MS) {
-        bool valid = read_sensors(&now);
+        read_sensors(&now);
         last_sample_ms = now;
 #if HAPTIC_BENCH_PWM_MAX_PERMILLE
-        uint16_t request = bench_pwm_request;
-        bench_pwm_request = 0;
-        if (!valid || bench_abort) {
+        /* Sensor status is diagnostic during the manual PWM signal check. */
+        uint16_t request = pwm_request_permille;
+        if (request > HAPTIC_BENCH_PWM_MAX_PERMILLE) {
             (void)write_pwm(0.0f);
-            bench_abort = false;
-        } else if (!active_pwm && request > 0 && request <= HAPTIC_BENCH_PWM_MAX_PERMILLE) {
-            bench_started_ms = now;
-            (void)write_pwm((float)request / 1000.0f);
+            pwm_status = HAL_ERROR;
+            pwm_request_permille = 0;
+        } else if (request != active_pwm && !write_pwm((float)request / 1000.0f)) {
+            pwm_request_permille = 0;
         }
 #else
-        (void)valid;
         ct_step(&ctrl, now, write_pwm);
 #endif
     }
@@ -342,6 +373,8 @@ void ClosedLoop_Poll(void)
     if (ctrl.state == CT_FAULT) {
         ct_step(&ctrl, HAL_GetTick(), write_pwm);
     }
+#elif HAPTIC_ENABLE_TORQUE_STREAM
+    poll_torque_stream(now);
 #endif
     closed_loop_faults = ctrl.faults;
 }

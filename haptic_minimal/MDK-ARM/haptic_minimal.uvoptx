@@ -153,17 +153,22 @@
         <Ww>
           <count>0</count>
           <WinNumber>1</WinNumber>
-          <ItemText>torque_sample.raw_counts</ItemText>
+          <ItemText>torque_sample.torque_nm</ItemText>
         </Ww>
         <Ww>
           <count>1</count>
           <WinNumber>1</WinNumber>
-          <ItemText>torque_status</ItemText>
+          <ItemText>torque_zero_adc_counts</ItemText>
         </Ww>
         <Ww>
           <count>2</count>
           <WinNumber>1</WinNumber>
-          <ItemText>torque_sample.torque_nm</ItemText>
+          <ItemText>applied_pwm_permille</ItemText>
+        </Ww>
+        <Ww>
+          <count>3</count>
+          <WinNumber>1</WinNumber>
+          <ItemText>pwm_request_permille</ItemText>
         </Ww>
       </WatchWindow1>
       <Tracepoint>

@@ -14,7 +14,7 @@
 #define TORQUE_GAIN_RESISTOR_OHM 1000.0f /* Target R22 setting in ohms. */
 #endif
 #ifndef TORQUE_SECOND_STAGE_GAIN
-#define TORQUE_SECOND_STAGE_GAIN 1.0f /* R69 open; R71 provides feedback. */
+#define TORQUE_SECOND_STAGE_GAIN (1.0f+5110.0f/2200.0f) /* R69 open; R71 provides feedback. */
 #endif
 #ifndef TORQUE_ADC_REFERENCE_V
 #define TORQUE_ADC_REFERENCE_V 3.3f
