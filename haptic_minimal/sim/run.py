@@ -328,7 +328,7 @@ def nominal_target(sc):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--variant", choices=("integral", "pi"), default="pi")
+    parser.add_argument("--variant", choices=("integral", "pi", "trim"), default="pi")
     parser.add_argument("--kp", type=float, default=0.05)
     parser.add_argument("--ki", type=float, default=0.15)
     parser.add_argument("--sweep", action="store_true")
@@ -344,9 +344,12 @@ def main(argv=None):
         sweep(SCENARIOS)
         return 0
 
-    cfg = Config(feedback_variant=args.variant,
-                 kp_a_per_nm=args.kp,
-                 feedback_a_per_nm_s=args.ki)
+    gains = (
+        dict(motion_kp_a_per_nm=args.kp, motion_ki_a_per_nm_s=args.ki)
+        if args.variant == "trim"
+        else dict(kp_a_per_nm=args.kp, feedback_a_per_nm_s=args.ki)
+    )
+    cfg = Config(feedback_variant=args.variant, **gains)
     plant_params = PlantParams(curve_scale=args.curve) if args.curve is not None else None
     print(f"variant={args.variant} kp={args.kp} ki={args.ki}"
           + (f" curve_scale={args.curve}" if args.curve is not None else "") + "\n")

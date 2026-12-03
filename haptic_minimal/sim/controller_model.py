@@ -5,12 +5,8 @@ can be measured offline before it is written into C. The C file stays
 authoritative: when this file and controller.c disagree, controller.c wins and
 this file is wrong.
 
-Two feedback variants live here:
-
-  "integral"  exactly what controller.c does today (pure integrator trim)
-  "pi"        candidate: proportional term + conditional-integration anti-windup
-
-Everything else (state machine, stall/lock, ramps, fault bits) is common.
+"integral" and "pi" provide historical comparisons. "trim" exercises the
+bounded motion feedback and preserves the supervisory state machine.
 """
 
 import math
@@ -68,8 +64,13 @@ class Config:
             (0.0, 0.00), (2.0, 0.16), (4.0, 0.32),
             (6.0, 0.48), (8.0, 0.64), (10.0, 0.80),
         ]
-        # Tuning-only knobs, absent from CtConfig until a variant is adopted.
         self.kp_a_per_nm = 0.05
+        # Model-only starting values; the board limits come from fixture data.
+        self.motion_trim_limit_a = 0.12
+        self.motion_trim_band_nm = 1.5
+        self.motion_deadband_nm = 0.2
+        self.motion_kp_a_per_nm = 0.05
+        self.motion_ki_a_per_nm_s = 0.15
         self.feedback_variant = "pi"
         for key, value in kw.items():
             setattr(self, key, value)
@@ -82,7 +83,8 @@ def _config_ok(k):
         k.speed_alpha, k.speed_limit_dps, k.input_on_nm, k.input_off_nm,
         k.deadband_nm, k.still_dps, k.target_margin_nm, k.feedback_a_per_nm_s,
         k.initial_a, k.max_a, k.current_at_10v_a, k.max_target_nm, k.rise_a_s,
-        k.fall_a_s,
+        k.fall_a_s, k.motion_trim_limit_a, k.motion_trim_band_nm, k.motion_deadband_nm,
+        k.motion_kp_a_per_nm, k.motion_ki_a_per_nm_s,
     ]
     if not all(math.isfinite(v) for v in values):
         return False
@@ -114,6 +116,13 @@ def _config_ok(k):
         and 0 < k.link_timeout_ms <= 60000
         and 0 < k.max_step_ms <= 100
         and 0 < k.stall_ms <= 60000
+        and (
+            k.feedback_variant != "trim"
+            or (0 < k.motion_trim_limit_a <= k.max_a
+                and 0 <= k.motion_deadband_nm < k.motion_trim_band_nm
+                and k.motion_kp_a_per_nm >= 0 and k.motion_ki_a_per_nm_s > 0
+                and len(k.feedforward) >= 2)
+        )
         and _feedforward_ok(k)
     )
 
@@ -182,6 +191,8 @@ class Controller:
         self.current_a = 0.0
         self.duty = 0.0
         self.trim_a = 0.0
+        self.moving_sample = False
+        self._reset_motion_trim()
         self.feedback_elapsed_ms = 0
         if not _config_ok(cfg):
             self.trip(ERR_CONFIG)
@@ -197,6 +208,7 @@ class Controller:
         self.locked = False
         self.stall_timing = False
         self.trim_a = 0.0
+        self._reset_motion_trim()
         self.feedback_elapsed_ms = 0
         self.output_ok = False
         if self.state != CT_FAULT:
@@ -214,6 +226,7 @@ class Controller:
     def sample(self, now, raw_counts, angle_word, ok):
         k = self.cfg
         feedback_elapsed = (now - self.sample_ms) if self.angle_ready else 0
+        self.moving_sample = False
         if not ok:
             self.valid = False
             self.contact = False
@@ -249,6 +262,7 @@ class Controller:
                 self.trip(ERR_LIMIT)
                 return
             self.angle_deg += delta
+            self.moving_sample = abs(speed) > k.still_dps
             self.speed_dps += k.speed_alpha * (speed - self.speed_dps)
             self.torque_nm += k.torque_alpha * (torque - self.torque_nm)
         else:
@@ -279,6 +293,9 @@ class Controller:
         if self.state == CT_RUNNING and (now - self.command_ms) > k.link_timeout_ms:
             self.trip(ERR_LINK)
             return False
+        if k.feedback_variant == "trim" and nm != self.requested_nm:
+            self._reset_motion_trim()
+            self.feedback_elapsed_ms = 0
         self.requested_nm = nm
         self.effective_nm = min(self.effective_nm, nm) if self.locked else nm
         self.target_set = True
@@ -300,6 +317,7 @@ class Controller:
         self.current_a = 0.0
         self.stall_timing = False
         self.trim_a = 0.0
+        self._reset_motion_trim()
         self.feedback_elapsed_ms = 0
         return True
 
@@ -317,6 +335,10 @@ class Controller:
         return True
 
     # -- control law ------------------------------------------------------
+    def _reset_motion_trim(self):
+        self.motion_integral_a = 0.0
+        self.motion_trim_a = 0.0
+
     def _feedback_current(self, error, sample_dt):
         k = self.cfg
         correction = 0.0
@@ -325,6 +347,8 @@ class Controller:
 
         if k.feedback_variant == "integral":
             return self._feedback_integral(correction)
+        if k.feedback_variant == "trim":
+            return self._motion_tracking_current(error, correction, sample_dt)
         return self._feedback_pi(error, correction)
 
     def _feedback_integral(self, correction):
@@ -358,7 +382,10 @@ class Controller:
         """
         k = self.cfg
         base = _feedforward_current(k, self.effective_nm) if k.feedforward else 0.0
-        effective = abs(self.speed_dps) > k.still_dps or error < 0.0
+        moving = abs(self.speed_dps) > k.still_dps and (
+            k.feedback_variant != "trim" or (self.moving_sample and not self.locked)
+        )
+        effective = moving or error < 0.0
         proportional = k.kp_a_per_nm * error if effective else 0.0
 
         candidate = base + proportional + self.trim_a + correction
@@ -367,6 +394,42 @@ class Controller:
         if effective and not (saturated_high or saturated_low):
             self.trim_a = _clamp(self.trim_a + correction, -base, k.max_a - base)
         return _clamp(base + proportional + self.trim_a, 0.0, k.max_a)
+
+    def _motion_tracking_current(self, error, policy_delta, sample_dt):
+        k = self.cfg
+        rotating = not self.locked and self.moving_sample and abs(self.speed_dps) > k.still_dps
+        if not rotating:
+            self._reset_motion_trim()
+            return self._feedback_pi(error, policy_delta)
+
+        base = min(k.max_a, _feedforward_current(k, self.effective_nm))
+        if abs(error) > k.motion_trim_band_nm:
+            self._reset_motion_trim()
+            if error < 0:
+                return min(self.current_a, self._feedback_pi(error, policy_delta))
+            self.trim_a = 0.0
+            return base
+
+        self.trim_a = 0.0
+        lower = -min(k.motion_trim_limit_a, base)
+        upper = min(k.motion_trim_limit_a, k.max_a - base)
+        if sample_dt > 0:
+            regulated_error = math.copysign(max(0.0, abs(error) - k.motion_deadband_nm), error)
+            proportional = k.motion_kp_a_per_nm * regulated_error
+            delta = k.motion_ki_a_per_nm_s * regulated_error * sample_dt
+            trim = _clamp(proportional + self.motion_integral_a, lower, upper)
+            requested = base + trim
+            if (delta > 0 and trim < upper and self.current_a >= requested) or (
+                delta < 0 and trim > lower and self.current_a <= requested
+            ):
+                room = upper - trim if delta > 0 else lower - trim
+                self.motion_integral_a = _clamp(
+                    self.motion_integral_a + _clamp(delta, min(0.0, room), max(0.0, room)),
+                    lower, upper,
+                )
+            self.motion_trim_a = proportional + self.motion_integral_a
+        self.motion_trim_a = _clamp(self.motion_trim_a, lower, upper)
+        return base + self.motion_trim_a
 
     def step(self, now, output):
         k = self.cfg
@@ -413,12 +476,14 @@ class Controller:
                 self.stall_timing = False
                 self.mode = MODE_OFF
                 self.trim_a = 0.0
+                self._reset_motion_trim()
             else:
                 if not self.contact:
                     wanted = k.initial_a
                     self.mode = MODE_INITIAL
                     self.stall_timing = False
                     self.trim_a = 0.0
+                    self._reset_motion_trim()
                 else:
                     stalled = error > k.deadband_nm and abs(self.speed_dps) <= k.still_dps
                     if stalled and not self.stall_timing:

@@ -18,8 +18,12 @@ typedef struct {
     float torque_alpha, speed_alpha, speed_limit_dps;
     float input_on_nm, input_off_nm, deadband_nm;
     float still_dps, target_margin_nm, feedback_a_per_nm_s;
-    /* Proportional gain in A/N.m; 0 gives the older integral-only behaviour. */
+    /* Proportional gain in A/N.m; 0 selects integral-only feedback. */
     float kp_a_per_nm;
+    /* Motion trim is limited to this command-current delta and error band.
+     * Both zero retain the original feedback law for offline comparisons. */
+    float motion_trim_limit_a, motion_trim_band_nm, motion_deadband_nm;
+    float motion_kp_a_per_nm, motion_ki_a_per_nm_s;
     /* A lock is kept only while the handle is held: a breakthrough re-arms to
      * the requested target, and slow creep grants authority in steps. */
     float lock_slip_deg, creep_step_nm, creep_a;
@@ -39,6 +43,8 @@ typedef struct {
     float torque_nm, angle_deg, speed_dps, previous_wrapped_deg;
     float requested_nm, effective_nm, current_a, duty;
     float trim_a;
+    float motion_integral_a, motion_trim_a; /* Bounded trim before the global slew limit. */
+    bool moving_sample; /* Latest unfiltered angular speed exceeds still_dps. */
     /* Authority frozen at the moment the lock engaged, and the angle it
      * engaged at, used to detect creep. */
     float lock_ceiling_a, locked_angle_deg;

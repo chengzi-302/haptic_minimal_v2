@@ -9,22 +9,22 @@
 
 ```bash
 cd sim
-python run.py                       # 当前固件的控制律（PI，kp=0.05，ki=0.15）
+python run.py                       # 原 PI 控制律，用于对照
 python run.py --variant integral    # 改造前的纯积分律，做对照
+python run.py --variant trim        # 正常转动时的限幅 PI 微调
 python run.py --kp 0.02 --ki 0.30
 python run.py --sweep               # 对 PI 做 kp/ki 网格搜索
 python run.py --only regrip --trace # 单场景 + 250 ms 轨迹
 python run.py --curve 0.8           # 把制动器传递打到前馈表的 80 %，查鲁棒性
 python run.py --csv trace.csv       # 把最后一个场景的轨迹存成 CSV
+python -m unittest -v test_motion_trim
 ```
 
 只需要标准库，不需要 numpy。
 
 ## 控制律
 
-固件现在跑的是 `kp_a_per_nm` 比例项 + `feedback_a_per_nm_s` 积分的 PI，外加三
-个闸门条件，和 `Myproject/controller.c` 里的 `feedback_current()` / `ct_step()`
-一一对应：
+默认仿真 `pi` 复现原有控制律。`trim` 使用独立的转动 PI 增益、误差窗口和输出限幅，保留以下状态策略。使用 `--variant trim --kp ... --ki ...` 时只调整微调增益。
 
 1. **静态闸门**：手柄不动（`|speed| <= still_dps`）且力矩低于有效目标时，加大电
    流不会改变读数（玩家就推这么点），此时冻结比例项和积分，避免积分饱和。

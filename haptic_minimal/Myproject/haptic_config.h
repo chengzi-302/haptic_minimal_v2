@@ -59,6 +59,12 @@ static const CtConfig haptic_config = {
     .feedback_a_per_nm_s = 0.0f,
     /* Simulation-tuned starting point; re-check on the bench before enabling. */
     .kp_a_per_nm = 0.05f,
+    /* Set these from fixture data before enabling commissioned control. */
+    .motion_trim_limit_a = 0.0f,
+    .motion_trim_band_nm = 0.0f,
+    .motion_deadband_nm = 0.0f,
+    .motion_kp_a_per_nm = 0.0f,
+    .motion_ki_a_per_nm_s = 0.0f,
     .lock_slip_deg = 1.5f,
     .creep_step_nm = 0.5f,
     .creep_a = 0.05f,

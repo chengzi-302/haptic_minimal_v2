@@ -36,7 +36,9 @@ static bool config_ok(const CtConfig *k) {
         k->angle_zero_deg,k->angle_min_deg,k->angle_max_deg,k->torque_alpha,
         k->speed_alpha,k->speed_limit_dps,k->input_on_nm,k->input_off_nm,
         k->deadband_nm,k->still_dps,k->target_margin_nm,k->feedback_a_per_nm_s,
-        k->kp_a_per_nm,k->lock_slip_deg,k->creep_step_nm,k->creep_a,
+        k->kp_a_per_nm,k->motion_trim_limit_a,k->motion_trim_band_nm,k->motion_deadband_nm,
+        k->motion_kp_a_per_nm,k->motion_ki_a_per_nm_s,
+        k->lock_slip_deg,k->creep_step_nm,k->creep_a,
         k->initial_a,k->max_a,k->current_at_10v_a,k->max_target_nm,k->rise_a_s,k->fall_a_s};
     for (unsigned i=0;i<sizeof(values)/sizeof(values[0]);++i)
         if (!isfinite(values[i])) return false;
@@ -49,6 +51,11 @@ static bool config_ok(const CtConfig *k) {
         k->lock_slip_deg>0 && k->creep_step_nm>=0 && k->creep_a>=0 &&
         k->initial_a>=0 &&
         k->max_a>0 && k->initial_a<=k->max_a && k->current_at_10v_a>=k->max_a &&
+        ((k->motion_trim_limit_a==0 && k->motion_trim_band_nm==0) ||
+         (k->motion_trim_limit_a>0 && k->motion_trim_limit_a<=k->max_a &&
+          k->motion_deadband_nm>=0 && k->motion_trim_band_nm>k->motion_deadband_nm &&
+          k->motion_kp_a_per_nm>=0 && k->motion_ki_a_per_nm_s>0 &&
+          k->feedforward_count>=2)) &&
         k->max_target_nm>0 && k->max_target_nm<=k->torque_limit_nm &&
         k->input_on_nm<k->max_target_nm && k->rise_a_s>0 && k->fall_a_s>0 &&
         k->sample_timeout_ms>0 && k->sample_timeout_ms<=1000 &&
@@ -56,10 +63,16 @@ static bool config_ok(const CtConfig *k) {
         k->max_step_ms>0 && k->max_step_ms<=100 && k->stall_ms>0 && k->stall_ms<=60000 &&
         feedforward_ok(k);
 }
+static void reset_motion_trim(Controller *c) {
+    c->motion_integral_a=0.0f;
+    c->motion_trim_a=0.0f;
+}
+
 void ct_stop(Controller *c) {
     c->mode=MODE_OFF; c->target_set=false; c->requested_nm=0; c->effective_nm=0;
     c->current_a=0; c->duty=0; c->locked=false; c->stall_timing=false;
     c->trim_a=0; c->feedback_elapsed_ms=0;
+    reset_motion_trim(c);
     c->output_ok=false;
     if (c->state!=CT_FAULT) c->state=CT_STOPPED;
 }
@@ -75,6 +88,7 @@ bool ct_fresh(const Controller *c,uint32_t now) {
 }
 void ct_sample(Controller *c,uint32_t now,int32_t raw,uint16_t word,bool ok) {
     uint32_t feedback_elapsed=c->angle_ready ? (uint32_t)(now-c->sample_ms) : 0;
+    c->moving_sample=false;
     if (!ok) { c->valid=false; c->contact=false; ct_trip(c,ERR_SENSOR); return; }
     float torque=((float)raw-c->cfg.torque_zero)*c->cfg.torque_nm_per_count;
     int32_t signed_angle=word & 0x7fff;
@@ -98,6 +112,7 @@ void ct_sample(Controller *c,uint32_t now,int32_t raw,uint16_t word,bool ok) {
             c->valid=false; ct_trip(c,ERR_LIMIT); return;
         }
         c->angle_deg+=delta;
+        c->moving_sample=fabsf(speed)>c->cfg.still_dps;
         c->speed_dps+=c->cfg.speed_alpha*(speed-c->speed_dps);
         c->torque_nm+=c->cfg.torque_alpha*(torque-c->torque_nm);
     } else {
@@ -118,6 +133,10 @@ bool ct_set_target(Controller *c,uint32_t now,float nm) {
     if (c->state==CT_RUNNING && (uint32_t)(now-c->command_ms)>c->cfg.link_timeout_ms) {
         ct_trip(c,ERR_LINK); return false;
     }
+    if (c->cfg.motion_trim_limit_a>0.0f && nm!=c->requested_nm) {
+        reset_motion_trim(c);
+        c->feedback_elapsed_ms=0; /* The first correction uses a new sample. */
+    }
     c->requested_nm=nm;
     c->effective_nm=c->locked ? fminf(c->effective_nm,nm) : nm;
     c->target_set=true; c->command_ms=now; return true;
@@ -126,6 +145,7 @@ bool ct_start(Controller *c,uint32_t now) {
     if (c->state!=CT_STOPPED || !c->target_set || !ct_fresh(c,now) ||
         (uint32_t)(now-c->command_ms)>c->cfg.link_timeout_ms || !c->output_ok) return false;
     c->state=CT_RUNNING; c->mode=MODE_INITIAL; c->current_a=0;
+    reset_motion_trim(c);
     c->stall_timing=false; c->trim_a=0; c->feedback_elapsed_ms=0; return true;
 }
 bool ct_clear(Controller *c,uint32_t now) {
@@ -138,7 +158,7 @@ bool ct_reestablish_reference(Controller *c) {
     c->stall_timing=false; return true;
 }
 
-static float feedback_current(Controller *c,float error,float sample_dt) {
+static float policy_feedback_current(Controller *c,float error,float sample_dt) {
     const CtConfig *k=&c->cfg;
     float base=k->feedforward_count?feedforward_current(k,c->effective_nm):0.0f;
     /* While the handle is static and the measured torque is below the effective
@@ -146,7 +166,9 @@ static float feedback_current(Controller *c,float error,float sample_dt) {
      * is not pushing that hard. Hold the feedforward value instead of winding
      * the integrator up. When the torque is already too high the actuator is
      * effective again, because less current lowers the reading. */
-    bool effective=fabsf(c->speed_dps)>k->still_dps || error<0.0f;
+    bool moving=fabsf(c->speed_dps)>k->still_dps &&
+        (k->motion_trim_limit_a==0.0f || (c->moving_sample && !c->locked));
+    bool effective=moving || error<0.0f;
     float proportional=effective?k->kp_a_per_nm*error:0.0f;
     float correction=0.0f;
     if (fabsf(error)>k->deadband_nm && !(c->locked && error>0.0f))
@@ -158,6 +180,47 @@ static float feedback_current(Controller *c,float error,float sample_dt) {
     if (effective && !at_max && !at_min)
         c->trim_a=clamp(c->trim_a+correction,-base,k->max_a-base);
     return clamp(base+proportional+c->trim_a,0.0f,k->max_a);
+}
+
+static float motion_tracking_current(Controller *c,float error,float sample_dt) {
+    const CtConfig *k=&c->cfg;
+    bool rotating=!c->locked && c->moving_sample && fabsf(c->speed_dps)>k->still_dps;
+    if (k->motion_trim_limit_a==0.0f || !rotating) {
+        reset_motion_trim(c);
+        return policy_feedback_current(c,error,sample_dt);
+    }
+
+    float base=fminf(k->max_a,feedforward_current(k,c->effective_nm));
+    if (fabsf(error)>k->motion_trim_band_nm) {
+        reset_motion_trim(c);
+        /* The supervisory relief remains available for large excess torque. */
+        if (error<0.0f)
+            return fminf(c->current_a,policy_feedback_current(c,error,sample_dt));
+        c->trim_a=0.0f;
+        return base;
+    }
+
+    c->trim_a=0.0f;
+    float lower=-fminf(k->motion_trim_limit_a,base);
+    float upper=fminf(k->motion_trim_limit_a,k->max_a-base);
+    if (sample_dt>0.0f) {
+        float regulated_error=copysignf(fmaxf(0.0f,fabsf(error)-k->motion_deadband_nm),error);
+        float proportional=k->motion_kp_a_per_nm*regulated_error;
+        float delta=k->motion_ki_a_per_nm_s*regulated_error*sample_dt;
+        float trim=clamp(proportional+c->motion_integral_a,lower,upper);
+        float requested=base+trim;
+        /* Hold the integrator while output is saturated or slewing in the
+         * requested direction. Clamp the last increment to the available room. */
+        if ((delta>0.0f && trim<upper && c->current_a>=requested) ||
+            (delta<0.0f && trim>lower && c->current_a<=requested)) {
+            float room=delta>0.0f ? upper-trim : lower-trim;
+            c->motion_integral_a=clamp(c->motion_integral_a+
+                clamp(delta,fminf(0.0f,room),fmaxf(0.0f,room)),lower,upper);
+        }
+        c->motion_trim_a=proportional+c->motion_integral_a;
+    }
+    c->motion_trim_a=clamp(c->motion_trim_a,lower,upper);
+    return base+c->motion_trim_a;
 }
 
 void ct_step(Controller *c,uint32_t now,CtWritePwm output) {
@@ -172,7 +235,6 @@ void ct_step(Controller *c,uint32_t now,CtWritePwm output) {
     }
     if (c->state==CT_RUNNING) {
         float dt=(float)elapsed/1000, wanted=c->current_a;
-        float error=c->effective_nm-fabsf(c->torque_nm);
         if (c->locked) {
             if (fabsf(c->speed_dps)>c->cfg.still_dps) {
                 /* Real breakthrough: re-arm to the requested target. */
@@ -183,16 +245,18 @@ void ct_step(Controller *c,uint32_t now,CtWritePwm output) {
                 c->effective_nm=fminf(c->requested_nm,c->effective_nm+c->cfg.creep_step_nm);
                 c->lock_ceiling_a=fminf(c->cfg.max_a,c->lock_ceiling_a+c->cfg.creep_a);
                 c->locked_angle_deg=c->angle_deg;
-                error=c->effective_nm-fabsf(c->torque_nm);
             }
         }
+        float error=c->effective_nm-fabsf(c->torque_nm);
         if (c->effective_nm==0) {
             c->current_a=0; c->stall_timing=false; c->mode=MODE_OFF;
             c->trim_a=0;
+            reset_motion_trim(c);
         } else {
             if (!c->contact) {
                 wanted=c->cfg.initial_a; c->mode=MODE_INITIAL; c->stall_timing=false;
                 c->trim_a=0;
+                reset_motion_trim(c);
             } else {
                 bool stalled=error>c->cfg.deadband_nm && fabsf(c->speed_dps)<=c->cfg.still_dps;
                 if (stalled && !c->stall_timing) { c->stall_timing=true; c->stall_since_ms=c->sample_ms; }
@@ -205,7 +269,7 @@ void ct_step(Controller *c,uint32_t now,CtWritePwm output) {
                     error=c->effective_nm-fabsf(c->torque_nm);
                 }
                 c->mode=c->locked ? MODE_LOCKED : MODE_FEEDBACK;
-                wanted=feedback_current(c,error,(float)feedback_elapsed/1000);
+                wanted=motion_tracking_current(c,error,(float)feedback_elapsed/1000);
             }
             wanted=clamp(wanted,0,c->cfg.max_a);
             /* While locked the brake holds exactly the authority it had when

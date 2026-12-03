@@ -344,6 +344,7 @@ bool ClosedLoop_Init(void)
     if (HAPTIC_COMMISSIONED &&
         (HAPTIC_ADC_MIN_COUNT < 1U || HAPTIC_ADC_MAX_COUNT > 4094U ||
          HAPTIC_ADC_MIN_COUNT >= HAPTIC_ADC_MAX_COUNT ||
+         haptic_config.motion_trim_limit_a <= 0.0f ||
          haptic_config.torque_zero <= HAPTIC_ADC_MIN_COUNT ||
          haptic_config.torque_zero >= HAPTIC_ADC_MAX_COUNT ||
          haptic_config.angle_min_deg <= -180.0f || haptic_config.angle_max_deg >= 180.0f ||
