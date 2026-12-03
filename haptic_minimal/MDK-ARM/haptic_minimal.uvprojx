@@ -646,6 +646,16 @@
               <FilePath>../Myproject/closed_loop.h</FilePath>
             </File>
             <File>
+              <FileName>sensor_stream.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Myproject/sensor_stream.c</FilePath>
+            </File>
+            <File>
+              <FileName>sensor_stream.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Myproject/sensor_stream.h</FilePath>
+            </File>
+            <File>
               <FileName>haptic_config.h</FileName>
               <FileType>5</FileType>
               <FilePath>../Myproject/haptic_config.h</FilePath>

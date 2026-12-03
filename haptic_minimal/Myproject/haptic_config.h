@@ -3,7 +3,8 @@
 
 #include "controller.h"
 
-/* USART3 command link uses PB10/TX and PB11/RX. Torque streaming uses PB10 only. */
+/* USART1 sends torque and angle on PB6/TX. USART3 control uses PB10/TX and PB11/RX. */
+#define HAPTIC_ENABLE_SENSOR_STREAM 1
 #define HAPTIC_ENABLE_USART3 0
 #define HAPTIC_ENABLE_TORQUE_STREAM 1
 #define HAPTIC_COMMISSIONED 0
@@ -28,6 +29,11 @@
 #endif
 
 #define HAPTIC_SAMPLE_MS 5U
+#if HAPTIC_ENABLE_SENSOR_STREAM
+#define HAPTIC_ACQUISITION_MS 1U
+#else
+#define HAPTIC_ACQUISITION_MS HAPTIC_SAMPLE_MS
+#endif
 #define HAPTIC_TELEMETRY_MS 20U
 /* Replace the rail-only checks with measured valid ADC bounds during calibration. */
 #define HAPTIC_ADC_MIN_COUNT 1U

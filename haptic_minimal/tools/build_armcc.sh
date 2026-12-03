@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Command-line build of the Keil MDK project without launching uVision.
 #
-# Mirrors MDK-ARM/haptic_minimal.uvprojx: ARMCC V5 (AC5), --cpu Cortex-M4.fp,
-# -O1 (Keil Optim=2), --c99, standard C library (useUlib=0),
-# USE_HAL_DRIVER + STM32F405xx, same include paths, same scatter regions.
+# Builds the Keil project's sources with ARMCC V5 (AC5), --cpu Cortex-M4.fp,
+# -O1, --c99, and the standard C library. The uVision target uses AC6.
 #
 #   bash tools/build_armcc.sh            # incremental build + size summary
 #   bash tools/build_armcc.sh --clean    # wipe the output directory first
@@ -82,6 +81,7 @@ Myproject/angle.c
 Myproject/torque.c
 Myproject/pwm_control.c
 Myproject/closed_loop.c
+Myproject/sensor_stream.c
 Myproject/controller.c
 Myproject/link.c
 "

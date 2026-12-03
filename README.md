@@ -13,8 +13,11 @@
 | 角度编码 | TLE5012B 磁编码器，SPI2（PB12–PB15） | `Myproject/angle.c` |
 | 阻力输出 | 磁粉制动器，TIM3_CH1 / PA6，10 kHz 低电平有效 PWM | `Myproject/pwm_control.c` |
 | 上位机链路 | USART3（PB10/PB11），115200 8N1，CRC-16 校验帧 | `Myproject/link.c` |
+| 力矩和角度遥测 | USART1（PB6/TX），460800 8N1，可通过蓝牙透传 | `Myproject/sensor_stream.c` |
 
 力矩通道的电路与标定方法见 [torque_circuit_calibration.md](haptic_minimal/torque_circuit_calibration.md)。
+
+蓝牙示波器支持经典蓝牙 COM 和 BLE 通知。接线、依赖和启动方法见 [USART1 遥测与蓝牙示波器](haptic_minimal/闭环联调.md#usart1-遥测与蓝牙示波器)。
 
 ## 控制逻辑
 
@@ -43,7 +46,7 @@ haptic_minimal/
 
 ## 构建
 
-**Keil**：打开 `haptic_minimal/MDK-ARM/haptic_minimal.uvprojx`，F7 编译。
+**Keil**：打开 `haptic_minimal/MDK-ARM/haptic_minimal.uvprojx`，使用 ARM Compiler 6，按 F7 编译。
 
 **命令行**（需要 Keil 的 ARMCC，默认路径 `D:\Keil_v5`，可用 `KEIL_ROOT` 覆盖）：
 
@@ -52,7 +55,7 @@ bash haptic_minimal/tools/build_armcc.sh          # 增量编译 + 链接 + 生�
 bash haptic_minimal/tools/build_armcc.sh --clean  # 全量重建
 ```
 
-产物写在临时目录，不污染工程；脚本配置与 Keil 工程一致，输出与 Keil 编译结果逐字节相同。
+命令行脚本使用 ARM Compiler 5，默认把产物写在临时目录。
 
 ## 离线仿真
 

@@ -1,6 +1,9 @@
 #include "closed_loop.h"
 #include "angle.h"
 #include "haptic_config.h"
+#if HAPTIC_ENABLE_SENSOR_STREAM
+#include "sensor_stream.h"
+#endif
 #include "pwm_control.h"
 #include "torque.h"
 #include <math.h>
@@ -24,7 +27,12 @@ volatile uint32_t closed_loop_faults;
 static Controller ctrl;
 static bool angle_ready, torque_ready;
 static uint32_t last_sample_ms;
+static uint32_t last_acquisition_ms;
 static uint16_t active_pwm;
+
+#if HAPTIC_ENABLE_SENSOR_STREAM
+static HAL_StatusTypeDef sensor_stream_status = HAL_ERROR;
+#endif
 
 #if HAPTIC_BENCH_PWM_MAX_PERMILLE
 /* Keil Watch setpoint: 0 requests zero analog output, 1000 requests full scale. */
@@ -76,7 +84,7 @@ static bool write_pwm(float duty)
     return pwm_status == HAL_OK;
 }
 
-static void read_sensors(uint32_t *now)
+static void read_sensors(uint32_t *now, bool control_due)
 {
     AngleSample angle = {0};
     TorqueSample torque = {0};
@@ -98,12 +106,19 @@ static void read_sensors(uint32_t *now)
         }
     }
     *now = HAL_GetTick();
-    bool valid = angle_status == HAL_OK && torque_status == HAL_OK &&
-                 torque.raw_counts >= HAPTIC_ADC_MIN_COUNT &&
-                 torque.raw_counts <= HAPTIC_ADC_MAX_COUNT;
-    if (HAPTIC_COMMISSIONED && !(ctrl.faults & ERR_CONFIG)) {
-        ct_sample(&ctrl, *now, torque.raw_counts, angle.raw_counts, valid);
+    bool angle_valid = angle_status == HAL_OK;
+    bool torque_valid = torque_status == HAL_OK &&
+                        torque.raw_counts >= HAPTIC_ADC_MIN_COUNT &&
+                        torque.raw_counts <= HAPTIC_ADC_MAX_COUNT;
+    if (control_due && HAPTIC_COMMISSIONED && !(ctrl.faults & ERR_CONFIG)) {
+        ct_sample(&ctrl, *now, torque.raw_counts, angle.raw_counts, angle_valid && torque_valid);
     }
+#if HAPTIC_ENABLE_SENSOR_STREAM
+    if (sensor_stream_status == HAL_OK) {
+        SensorStream_Publish(torque_valid ? torque.torque_nm : NAN,
+                             angle_valid ? angle.shaft_relative_deg : NAN);
+    }
+#endif
 }
 
 #if HAPTIC_ENABLE_USART3 || HAPTIC_ENABLE_TORQUE_STREAM
@@ -375,6 +390,9 @@ bool ClosedLoop_Init(void)
         HAL_NVIC_EnableIRQ(USART3_IRQn);
     }
 #endif
+#if HAPTIC_ENABLE_SENSOR_STREAM
+    sensor_stream_status = SensorStream_Init();
+#endif
     closed_loop_faults = ctrl.faults;
     return true;
 }
@@ -386,8 +404,14 @@ void ClosedLoop_Poll(void)
     /* Enforce expiry before handling a sample or late command. */
     ct_step(&ctrl, now, write_pwm);
 #endif
-    if ((uint32_t)(now - last_sample_ms) >= HAPTIC_SAMPLE_MS) {
-        read_sensors(&now);
+    /* Fast telemetry reuses the sensors without changing the control update interval. */
+    bool control_due = (uint32_t)(now - last_sample_ms) >= HAPTIC_SAMPLE_MS;
+    if (control_due || (HAPTIC_ENABLE_SENSOR_STREAM &&
+        (uint32_t)(now - last_acquisition_ms) >= HAPTIC_ACQUISITION_MS)) {
+        last_acquisition_ms = now;
+        read_sensors(&now, control_due);
+    }
+    if (control_due) {
         last_sample_ms = now;
 #if HAPTIC_BENCH_PWM_MAX_PERMILLE
         /* Sensor status is diagnostic during the manual PWM signal check. */
