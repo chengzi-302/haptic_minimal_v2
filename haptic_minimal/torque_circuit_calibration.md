@@ -21,9 +21,9 @@ J5 的 4 脚接红 E+，1 脚接黑 E−，2 脚接绿 S+，3 脚接白 S−。�
 
 ## Keil 设置
 
-Myproject/torque.h 默认 R22＝1000 Ω、第二级增益＝1、电桥激励＝3.558 V。该阻值对应准备调到的档位，软件无法读取电位器位置。若采用其他阻值，改 TORQUE_GAIN_RESISTOR_OHM；若已测得桥压，改 TORQUE_BRIDGE_EXCITATION_V。改动后重新编译。
+当前 `Myproject/torque.h` 按 R22＝1000 Ω、第二级增益约 3.323、电桥激励约 3.558 V 计算，默认斜率约为 0.05634 N·m/count。第二级增益应与实板接法一致。上面 R69 空焊的电路分析按第二级增益为 1 计算，对应理论斜率约为 0.187216 N·m/count。实际斜率以整机标定为准。
 
-在 1 kΩ 档，12 位 ADC、3.3 V 参考下，正负满量程标称各变化约 267 counts。理想空载码为 2048，两端约为 1781 和 2315。理论斜率为 0.187216 N·m/count，实际斜率以整机标定为准。
+标定模式默认启用 `HAPTIC_TORQUE_AUTO_ZERO`。松开手柄后上电或复位，固件保持 PWM 零输出，等待 250 ms，再取 32 个有效 ADC 读数的平均值作为本次零点。Watch 中 `torque_tare_status = HAL_OK` 表示校零成功。如果采样失败或 ADC 越界，保留原零点。闭环启用时使用已填写的闭环标定值。
 
 | Watch 变量 | 操作 |
 |---|---|
@@ -38,7 +38,7 @@ Myproject/torque.h 默认 R22＝1000 Ω、第二级增益＝1、电桥激励＝3
 
 两点换算使用 k = T1 / (N1 − N0)。若标定允许正反向，在幅值相同的 +T 和 −T 下，可用 k = 2T / (N+ − N−)，然后用无载与中间点验证。出现力矩继续增加而 ADC 码停滞的区间应先排查硬件削顶。调整 R22 后需要重测斜率。
 
-Watch 参数复位后会重置。确认标定结果后，在 Myproject/torque.h 中把 TORQUE_ZERO_ADC_COUNTS 设为实测零点，并定义 TORQUE_CALIBRATED_NM_PER_COUNT 为实测带符号斜率；重新构建并烧录即可保留。该宏生效后，程序直接使用实测系数。
+Watch 参数复位后会重置。如果需要使用固定零点，把 `HAPTIC_TORQUE_AUTO_ZERO` 设为 0，再在 `Myproject/torque.h` 中把 `TORQUE_ZERO_ADC_COUNTS` 设为实测零点。将 `TORQUE_CALIBRATED_NM_PER_COUNT` 定义为实测带符号斜率，可在两种零点模式下使用实测换算系数。修改后重新构建并烧录。
 
 [Analog Devices AD8221 数据手册，第 4 页增益和输出摆幅](https://www.analog.com/media/en/technical-documentation/data-sheets/AD8221.pdf)
 

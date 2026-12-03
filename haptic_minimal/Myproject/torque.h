@@ -34,7 +34,7 @@
 
 /* Keil Watch: signed N.m/count, editable after Torque_Init; read every sample.
  * A Watch edit is temporary. Define TORQUE_CALIBRATED_NM_PER_COUNT to retain it
- * after rebuilding/reset. Nominal value with R22 at 1 kOhm: 0.187216. */
+ * after rebuilding/reset. The default calculation includes both gain stages. */
 extern volatile float torque_nm_per_count;
 
 typedef struct {

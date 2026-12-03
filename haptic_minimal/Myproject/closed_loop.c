@@ -31,6 +31,37 @@ static uint16_t active_pwm;
 volatile uint16_t pwm_request_permille = 0;
 #endif
 
+#if HAPTIC_TORQUE_AUTO_ZERO && !HAPTIC_COMMISSIONED
+#define TORQUE_ZERO_SETTLE_MS 250U
+#define TORQUE_ZERO_SAMPLES   32U
+volatile HAL_StatusTypeDef torque_tare_status = HAL_BUSY;
+
+static HAL_StatusTypeDef tare_unloaded_torque(void)
+{
+    uint32_t sum = 0;
+    HAL_Delay(TORQUE_ZERO_SETTLE_MS);
+    for (unsigned i = 0; i < TORQUE_ZERO_SAMPLES; ++i) {
+        TorqueSample sample;
+        HAL_StatusTypeDef status = Torque_Read(&sample);
+        if (status != HAL_OK) {
+            return status;
+        }
+        if (sample.raw_counts < HAPTIC_ADC_MIN_COUNT || sample.raw_counts > HAPTIC_ADC_MAX_COUNT) {
+            return HAL_ERROR;
+        }
+        sum += sample.raw_counts;
+        HAL_Delay(HAPTIC_SAMPLE_MS);
+    }
+
+    const float zero = (float)sum / TORQUE_ZERO_SAMPLES;
+    HAL_StatusTypeDef status = Torque_SetZeroCounts(zero);
+    if (status == HAL_OK) {
+        torque_zero_adc_counts = zero;
+    }
+    return status;
+}
+#endif
+
 static bool write_pwm(float duty)
 {
     if (!isfinite(duty) || duty < 0.0f || duty > 1.0f) {
@@ -323,6 +354,9 @@ bool ClosedLoop_Init(void)
     angle_ready = angle_status == HAL_OK;
     torque_status = Torque_Init();
     torque_ready = torque_status == HAL_OK;
+#if HAPTIC_TORQUE_AUTO_ZERO && !HAPTIC_COMMISSIONED
+    torque_tare_status = torque_ready ? tare_unloaded_torque() : torque_status;
+#endif
     if (HAPTIC_COMMISSIONED && torque_ready) {
         torque_nm_per_count = haptic_config.torque_nm_per_count;
         torque_zero_adc_counts = haptic_config.torque_zero;

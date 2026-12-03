@@ -8,6 +8,9 @@
 #define HAPTIC_ENABLE_TORQUE_STREAM 1
 #define HAPTIC_COMMISSIONED 0
 
+/* Start the bench firmware with the handle unloaded when auto-zero is enabled. */
+#define HAPTIC_TORQUE_AUTO_ZERO 1
+
 /* Manual PWM signal check with brake power disconnected. Set to 0 to disable. */
 #define HAPTIC_BENCH_PWM_MAX_PERMILLE 1000
 
