@@ -5,6 +5,8 @@
 
 /* USART1 sends torque and angle on PB6/TX. USART3 control uses PB10/TX and PB11/RX. */
 #define HAPTIC_ENABLE_SENSOR_STREAM 1
+/* Pace 20-byte frames at 50 Hz (1000 B/s) to prevent BLE UART buffer overflow. */
+#define HAPTIC_SENSOR_STREAM_PERIOD_MS 20U
 #define HAPTIC_ENABLE_USART3 0
 #define HAPTIC_ENABLE_TORQUE_STREAM 1
 #define HAPTIC_COMMISSIONED 0
@@ -14,6 +16,9 @@
 
 /* Manual PWM signal check with brake power disconnected. Set to 0 to disable. */
 #define HAPTIC_BENCH_PWM_MAX_PERMILLE 1000
+/* Remote manual PWM is available only in the bench build. */
+#define HAPTIC_ENABLE_SCOPE_PWM (HAPTIC_ENABLE_SENSOR_STREAM && HAPTIC_BENCH_PWM_MAX_PERMILLE)
+#define HAPTIC_SCOPE_PWM_TIMEOUT_MS 500U
 
 #if HAPTIC_COMMISSIONED && (!HAPTIC_ENABLE_USART3 || HAPTIC_BENCH_PWM_MAX_PERMILLE)
 #error Commissioned control requires USART3 and excludes manual calibration PWM.

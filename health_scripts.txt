@@ -1,0 +1,103 @@
+======================================================================
+## "Inf. Health"
+[ENABLE]
+//code from here to '[DISABLE]' will be used to enable the cheat
+alloc(newmem,2048,"GameAssembly.dll"+57C7B4) 
+label(returnhere)
+label(originalcode)
+label(exit)
+
+newmem: //this is allocated memory, you have read,write,execute access
+  comiss xmm0,[rax+20]     // nouvelle santé <= santé actuelle ?
+  jbe returnhere               // oui : c'est un dégât, on n'écrit pas
+  movss [rax+20],xmm0     // non : soin, on écrit
+  jmp returnhere
+
+originalcode:
+movss [rax+20],xmm0
+
+exit:
+jmp returnhere
+
+"GameAssembly.dll"+57C7B4:
+jmp newmem
+returnhere:
+
+
+ 
+ 
+[DISABLE]
+//code from here till the end of the code will be used to disable the cheat
+dealloc(newmem)
+"GameAssembly.dll"+57C7B4:
+db F3 0F 11 40 20
+//movss [rax+20],xmm0
+
+======================================================================
+## "Inf. Heatlh AOB"
+{ Game   : KORRIDOR.exe
+  Version: 
+  Date   : 2026-11-23
+  Author : WarC0zes
+
+  This script does blah blah blah
+}
+
+[ENABLE]
+
+aobscanmodule(INJECT,GameAssembly.dll,C1 F3 0F 11 40 20) // should be unique
+alloc(newmem,$1000,INJECT)
+
+label(code)
+label(return)
+
+newmem:
+  comiss xmm0,[rax+20]     // nouvelle santé <= santé actuelle ?
+  jbe return               // oui : c'est un dégât, on n'écrit pas
+  movss [rax+20],xmm0     // non : soin, on écrit
+  jmp return
+
+code:
+  movss [rax+20],xmm0
+  jmp return
+
+INJECT+01:
+  jmp newmem
+return:
+registersymbol(INJECT)
+
+[DISABLE]
+
+INJECT+01:
+  db F3 0F 11 40 20
+
+unregistersymbol(INJECT)
+dealloc(newmem)
+
+{
+// ORIGINAL CODE - INJECTION POINT: GameAssembly.dll+57C7B4
+
+GameAssembly.dll+57C780: 48 8B 05 A1 1D B9 02  - mov rax,[GameAssembly.dll+310E528]
+GameAssembly.dll+57C787: 48 8B 88 B8 00 00 00  - mov rcx,[rax+000000B8]
+GameAssembly.dll+57C78E: 48 8B 01              - mov rax,[rcx]
+GameAssembly.dll+57C791: 48 85 C0              - test rax,rax
+GameAssembly.dll+57C794: 0F 84 2D 04 00 00     - je GameAssembly.dll+57CBC7
+GameAssembly.dll+57C79A: 48 8B 80 E8 00 00 00  - mov rax,[rax+000000E8]
+GameAssembly.dll+57C7A1: 48 85 C0              - test rax,rax
+GameAssembly.dll+57C7A4: 0F 84 1D 04 00 00     - je GameAssembly.dll+57CBC7
+GameAssembly.dll+57C7AA: F3 0F 10 40 20        - movss xmm0,[rax+20]
+GameAssembly.dll+57C7AF: F3 41 0F 5C C1        - subss xmm0,xmm9
+// ---------- INJECTING HERE ----------
+GameAssembly.dll+57C7B4: F3 0F 11 40 20        - movss [rax+20],xmm0
+// ---------- DONE INJECTING  ----------
+GameAssembly.dll+57C7B9: 48 8B 15 68 1D B9 02  - mov rdx,[GameAssembly.dll+310E528]
+GameAssembly.dll+57C7C0: 48 8B 82 B8 00 00 00  - mov rax,[rdx+000000B8]
+GameAssembly.dll+57C7C7: 48 8B 00              - mov rax,[rax]
+GameAssembly.dll+57C7CA: 48 85 C0              - test rax,rax
+GameAssembly.dll+57C7CD: 0F 84 F4 03 00 00     - je GameAssembly.dll+57CBC7
+GameAssembly.dll+57C7D3: 48 8B 80 E8 00 00 00  - mov rax,[rax+000000E8]
+GameAssembly.dll+57C7DA: 48 85 C0              - test rax,rax
+GameAssembly.dll+57C7DD: 0F 84 E4 03 00 00     - je GameAssembly.dll+57CBC7
+GameAssembly.dll+57C7E3: 33 FF                 - xor edi,edi
+GameAssembly.dll+57C7E5: 0F 2F 78 20           - comiss xmm7,[rax+20]
+}

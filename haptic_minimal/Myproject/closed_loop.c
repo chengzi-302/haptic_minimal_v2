@@ -84,6 +84,63 @@ static bool write_pwm(float duty)
     return pwm_status == HAL_OK;
 }
 
+#if HAPTIC_ENABLE_SCOPE_PWM
+static bool scope_pwm_active;
+static uint32_t scope_pwm_last_ms;
+
+static void poll_scope_pwm(uint32_t now)
+{
+    if (scope_pwm_active && (uint32_t)(now - scope_pwm_last_ms) >= HAPTIC_SCOPE_PWM_TIMEOUT_MS) {
+        pwm_request_permille = 0;
+        if (write_pwm(0.0f)) {
+            scope_pwm_active = false;
+        }
+    }
+    uint16_t token, request;
+    if (sensor_stream_status != HAL_OK || !SensorStream_TakePwm(&token, &request)) {
+        return;
+    }
+    uint16_t result = SCOPE_PWM_REJECTED;
+    if (request == SCOPE_PWM_QUERY) {
+        result = HAPTIC_BENCH_PWM_MAX_PERMILLE;
+    } else if (request == SCOPE_PWM_REFRESH) {
+        if (scope_pwm_active && pwm_status == HAL_OK) {
+            scope_pwm_last_ms = now;
+            result = applied_pwm_permille;
+        }
+    } else if (request == 0) {
+        pwm_request_permille = 0;
+        scope_pwm_active = !write_pwm(0.0f);
+        result = scope_pwm_active ? SCOPE_PWM_REJECTED : 0;
+    } else if (request <= HAPTIC_BENCH_PWM_MAX_PERMILLE && pwm_request_permille == 0) {
+        scope_pwm_active = true;
+        scope_pwm_last_ms = now;
+        if (write_pwm((float)request / 1000.0f)) {
+            result = applied_pwm_permille;
+        } else {
+            scope_pwm_active = !write_pwm(0.0f);
+        }
+    }
+    SensorStream_ReplyPwm(token, result);
+}
+#endif
+
+#if HAPTIC_ENABLE_SENSOR_STREAM
+static uint16_t encode_zero_adc_q4(void)
+{
+    float zero = torque_zero_adc_counts;
+#if HAPTIC_TORQUE_AUTO_ZERO && !HAPTIC_COMMISSIONED
+    if (torque_tare_status != HAL_OK && zero == TORQUE_ZERO_ADC_COUNTS) {
+        return (uint16_t)SENSOR_STREAM_ZERO_INVALID;
+    }
+#endif
+    if (!isfinite(zero) || zero < 0.0f || zero > 4095.0f) {
+        return (uint16_t)SENSOR_STREAM_ZERO_INVALID;
+    }
+    return (uint16_t)(zero * (float)SENSOR_STREAM_ZERO_SCALE + 0.5f);
+}
+#endif
+
 static void read_sensors(uint32_t *now, bool control_due)
 {
     AngleSample angle = {0};
@@ -115,8 +172,15 @@ static void read_sensors(uint32_t *now, bool control_due)
     }
 #if HAPTIC_ENABLE_SENSOR_STREAM
     if (sensor_stream_status == HAL_OK) {
-        SensorStream_Publish(torque_valid ? torque.torque_nm : NAN,
-                             angle_valid ? angle.shaft_relative_deg : NAN);
+        /* Keep rail readings visible on the bench scope while preserving
+         * strict ADC bounds for commissioned closed-loop control. */
+        bool stream_torque_ok = HAPTIC_COMMISSIONED ? torque_valid : (torque_status == HAL_OK);
+        uint16_t stream_raw = (torque_status == HAL_OK) ? torque.raw_counts
+                                                        : (uint16_t)SENSOR_STREAM_RAW_INVALID;
+        SensorStream_Publish(stream_torque_ok ? torque.torque_nm : NAN,
+                             angle_valid ? angle.shaft_relative_deg : NAN,
+                             stream_raw,
+                             encode_zero_adc_q4());
     }
 #endif
 }
@@ -400,6 +464,9 @@ bool ClosedLoop_Init(void)
 void ClosedLoop_Poll(void)
 {
     uint32_t now = HAL_GetTick();
+#if HAPTIC_ENABLE_SCOPE_PWM
+    poll_scope_pwm(now);
+#endif
 #if !HAPTIC_BENCH_PWM_MAX_PERMILLE
     /* Enforce expiry before handling a sample or late command. */
     ct_step(&ctrl, now, write_pwm);
@@ -414,14 +481,20 @@ void ClosedLoop_Poll(void)
     if (control_due) {
         last_sample_ms = now;
 #if HAPTIC_BENCH_PWM_MAX_PERMILLE
-        /* Sensor status is diagnostic during the manual PWM signal check. */
-        uint16_t request = pwm_request_permille;
-        if (request > HAPTIC_BENCH_PWM_MAX_PERMILLE) {
-            (void)write_pwm(0.0f);
-            pwm_status = HAL_ERROR;
-            pwm_request_permille = 0;
-        } else if (request != active_pwm && !write_pwm((float)request / 1000.0f)) {
-            pwm_request_permille = 0;
+#if HAPTIC_ENABLE_SCOPE_PWM
+        if (!scope_pwm_active)
+#endif
+        {
+            /* Sensor status is diagnostic during the manual PWM signal check. */
+            uint16_t request = pwm_request_permille;
+            if (request > HAPTIC_BENCH_PWM_MAX_PERMILLE) {
+                (void)write_pwm(0.0f);
+                pwm_status = HAL_ERROR;
+                pwm_request_permille = 0;
+            } else if ((request != active_pwm || pwm_status != HAL_OK) &&
+                       !write_pwm((float)request / 1000.0f)) {
+                pwm_request_permille = 0;
+            }
         }
 #else
         ct_step(&ctrl, now, write_pwm);

@@ -11,6 +11,7 @@
 #define TLE_READ_ANGLE           0x8021U
 #define TLE_READ_STATUS          0x8001U
 #define TLE_NO_ERRORS            0xF000U
+#define TLE_VALID_ANGLE          0x1000U
 #define TLE_RESPONSE_MASK        0x0F00U
 #define TLE_ANGLE_MASK           0x7FFFU
 #define TLE_COUNTS_PER_TURN      32768L
@@ -25,7 +26,7 @@ static int64_t relative_counts;
 
 static void angle_bus_delay(void)
 {
-    uint32_t cycles;
+    volatile uint32_t cycles;
 
     /* At least 128 CPU cycles, covering the SSC minimum CSQ off time. */
     for (cycles = 0U; cycles < 128U; ++cycles)
@@ -37,15 +38,24 @@ static void angle_bus_delay(void)
 static HAL_StatusTypeDef angle_read_register(uint16_t command, uint16_t frame[2])
 {
     HAL_StatusTypeDef status;
+    uint32_t primask;
 
     HAL_GPIO_WritePin(GPIOB, ANGLE_CS_PIN, GPIO_PIN_RESET);
     angle_bus_delay();
+    /* Guard the 3 us command + DATA-line turnaround so no ISR stretches PB15
+     * push-pull output while TLE5012B begins driving the shared SSC line. */
+    primask = __get_PRIMASK();
+    __disable_irq();
     status = HAL_SPI_Transmit(&angle_spi, (uint8_t *)&command, 1U,
                               ANGLE_SPI_TIMEOUT_MS);
     if (status == HAL_OK)
     {
         /* PB15 and PB14 share the bidirectional SSC data line on the board. */
         GPIOB->MODER &= ~ANGLE_MOSI_MODE_MASK;
+    }
+    __set_PRIMASK(primask);
+    if (status == HAL_OK)
+    {
         angle_bus_delay();
         frame[0] = 0xFFFFU;
         frame[1] = 0xFFFFU;
@@ -106,9 +116,14 @@ HAL_StatusTypeDef Angle_Init(void)
     gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
     HAL_GPIO_Init(GPIOB, &gpio);
 
-    gpio.Pin = ANGLE_SCK_PIN | ANGLE_MISO_PIN | ANGLE_MOSI_PIN;
+    gpio.Pin = ANGLE_SCK_PIN;
     gpio.Mode = GPIO_MODE_AF_PP;
+    gpio.Pull = GPIO_NOPULL;
     gpio.Alternate = GPIO_AF5_SPI2;
+    HAL_GPIO_Init(GPIOB, &gpio);
+
+    gpio.Pin = ANGLE_MISO_PIN | ANGLE_MOSI_PIN;
+    gpio.Pull = GPIO_PULLUP;
     HAL_GPIO_Init(GPIOB, &gpio);
 
     angle_spi.Instance = SPI2;
@@ -126,7 +141,9 @@ HAL_StatusTypeDef Angle_Init(void)
     status = HAL_SPI_Init(&angle_spi);
     if (status == HAL_OK)
     {
+        uint16_t status_frame[2];
         HAL_Delay(10U);
+        (void)angle_read_register(TLE_READ_STATUS, status_frame);
         angle_initialized = 1U;
     }
     return status;
@@ -137,7 +154,8 @@ HAL_StatusTypeDef Angle_Read(AngleSample *sample)
     uint16_t frame[2];
     uint16_t response;
     uint16_t counts;
-    HAL_StatusTypeDef status;
+    HAL_StatusTypeDef status = HAL_ERROR;
+    uint32_t attempt;
     int32_t delta;
 
     if (sample == NULL || angle_initialized == 0U)
@@ -145,25 +163,43 @@ HAL_StatusTypeDef Angle_Read(AngleSample *sample)
         return HAL_ERROR;
     }
 
-    status = angle_read_register(TLE_READ_ANGLE, frame);
+    for (attempt = 0U; attempt < 2U; ++attempt)
+    {
+        status = angle_read_register(TLE_READ_ANGLE, frame);
+        if (status != HAL_OK)
+        {
+            continue;
+        }
+
+        /* One active-low response bit identifies the replying sensor. */
+        response = (uint16_t)(~frame[1]) & TLE_RESPONSE_MASK;
+        if (response == 0U || (response & (response - 1U)) != 0U ||
+            (uint8_t)frame[1] != tle_crc8(TLE_READ_ANGLE, frame[0]))
+        {
+            status = HAL_ERROR;
+            continue;
+        }
+
+        if ((frame[1] & TLE_NO_ERRORS) != TLE_NO_ERRORS)
+        {
+            /* Acknowledge sticky flags in STAT without overwriting frame[]. */
+            uint16_t status_frame[2];
+            (void)angle_read_register(TLE_READ_STATUS, status_frame);
+        }
+
+        /* Accept CRC-verified angle whenever STAT_ANG confirms valid CORDIC
+         * output, even if magnet air-gap tolerance asserts S_MAGOL/STAT_ERR. */
+        if ((frame[1] & TLE_VALID_ANGLE) != 0U)
+        {
+            status = HAL_OK;
+            break;
+        }
+        status = HAL_ERROR;
+    }
+
     if (status != HAL_OK)
     {
         return status;
-    }
-
-    /* One active-low response bit identifies the replying sensor. */
-    response = (uint16_t)(~frame[1]) & TLE_RESPONSE_MASK;
-    if (response == 0U || (response & (response - 1U)) != 0U ||
-        (uint8_t)frame[1] != tle_crc8(TLE_READ_ANGLE, frame[0]))
-    {
-        return HAL_ERROR;
-    }
-
-    if ((frame[1] & TLE_NO_ERRORS) != TLE_NO_ERRORS)
-    {
-        /* A STAT read acknowledges sticky flags. Discard this angle sample. */
-        (void)angle_read_register(TLE_READ_STATUS, frame);
-        return HAL_ERROR;
     }
 
     counts = frame[0] & TLE_ANGLE_MASK;
