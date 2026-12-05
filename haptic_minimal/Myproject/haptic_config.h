@@ -11,8 +11,14 @@
 #define HAPTIC_ENABLE_TORQUE_STREAM 1
 #define HAPTIC_COMMISSIONED 0
 
-/* Start the bench firmware with the handle unloaded when auto-zero is enabled. */
+/* Start the bench firmware at the unloaded home position. */
 #define HAPTIC_TORQUE_AUTO_ZERO 1
+#define HAPTIC_TORQUE_TARE_EXCURSION_DEG 5.0f
+#define HAPTIC_TORQUE_TARE_HOME_BAND_DEG 0.5f
+#define HAPTIC_TORQUE_TARE_RETURN_SETTLE_MS 1000U
+/* Peak-to-peak stability and maximum shift from both established zeros. */
+#define HAPTIC_TORQUE_TARE_MAX_SPAN_COUNTS 8U
+#define HAPTIC_TORQUE_TARE_MAX_SHIFT_COUNTS 16.0f
 
 /* Manual PWM signal check with brake power disconnected. Set to 0 to disable. */
 #define HAPTIC_BENCH_PWM_MAX_PERMILLE 1000

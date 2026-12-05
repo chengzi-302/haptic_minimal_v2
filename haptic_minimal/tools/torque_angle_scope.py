@@ -105,7 +105,7 @@ class ScopeWindow(W.QWidget):
         self.adc_raw = deque(maxlen=HISTORY_SIZE)
         self.adc_zero = deque(maxlen=HISTORY_SIZE)
         self.has_adc_telemetry = False
-        self.zero_tare_failed = False
+        self.board_zero_invalid = False
         self.torque_filter = TorqueFilter(SAMPLE_HZ)
         self.torque_display_zero = None
         self.last_sample_at = 0.0
@@ -450,7 +450,7 @@ class ScopeWindow(W.QWidget):
         self.adc_raw.clear()
         self.adc_zero.clear()
         self.has_adc_telemetry = False
-        self.zero_tare_failed = False
+        self.board_zero_invalid = False
         self.torque_filter.reset()
         self.torque_display_zero = None
         self.last_sample_at = 0.0
@@ -515,9 +515,9 @@ class ScopeWindow(W.QWidget):
             if raw_adc is not None or zero_adc is not None or zero_invalid:
                 self.has_adc_telemetry = True
             if zero_invalid:
-                self.zero_tare_failed = True
+                self.board_zero_invalid = True
             elif zero_adc is not None:
-                self.zero_tare_failed = False
+                self.board_zero_invalid = False
 
             missing = index == first and first != self.next_index
             period = None
@@ -568,12 +568,6 @@ class ScopeWindow(W.QWidget):
         self.diag_banner.show()
 
     def diagnose_window(self, x, raw_torque, angle, adc_vals, latest_zero):
-        if self.zero_tare_failed:
-            return (
-                "error",
-                "⚠ 板端上电自动校零失败：上电时 PC4 触及 ADC 端轨（0 或 4095），请检查 U10/U24 供电、"
-                "RPT_REFV (1.65 V) 与传感器接线。",
-            )
         finite_adc = adc_vals[np.isfinite(adc_vals)]
         if finite_adc.size:
             adc_min = int(round(float(finite_adc.min())))
@@ -587,15 +581,21 @@ class ScopeWindow(W.QWidget):
                 )
                 return (
                     "error",
-                    f"⚠ 硬件负向削顶：PC4 已触及 0 V 下限端轨（最低 ADC = {adc_min}，{v_min:.3f} V；"
+                    f"⚠ 硬件负向削顶：窗口内 PC4 接近 0 V 下限端轨（最低 ADC = {adc_min}，{v_min:.3f} V；"
                     f"板端零点 N0 = {z_txt}）。第二级运放 U24 (AD8605) 输出饱和，请检查 R69 偏置或 RPT_REFV。",
                 )
             if adc_max >= 4090:
                 return (
                     "error",
-                    f"⚠ 硬件正向削顶：PC4 已触及 3.3 V 上限端轨（最高 ADC = {adc_max}，{v_max:.3f} V）。"
+                    f"⚠ 硬件正向削顶：窗口内 PC4 接近 3.3 V 上限端轨（最高 ADC = {adc_max}，{v_max:.3f} V）。"
                     "请增大 R22 降低增益或检查偏置。",
                 )
+        if self.board_zero_invalid:
+            return (
+                "warn",
+                "⚠ 板端零点尚未建立，力矩读数使用默认基准。请在开机位置松手。若提示持续，请保持无载并重新上电。",
+            )
+        if finite_adc.size:
             if (np.isfinite(latest_zero) and latest_zero < 1800) or adc_min < 1740:
                 z_txt = (
                     f"{latest_zero:.1f} ({latest_zero * ADC_REFERENCE_V / ADC_COUNTS_RANGE:.3f} V)"
@@ -692,8 +692,8 @@ class ScopeWindow(W.QWidget):
                 adc_text = f"PC4 ADC：{cur_adc} ({cur_v:.3f} V)"
             else:
                 adc_text = "PC4 ADC：无效"
-            if self.zero_tare_failed:
-                adc_text += "　板端零点 N0：校零失败(越界)"
+            if self.board_zero_invalid:
+                adc_text += "　板端零点 N0：未建立"
             elif np.isfinite(latest_zero):
                 z_v = latest_zero * ADC_REFERENCE_V / ADC_COUNTS_RANGE
                 adc_text += f"　板端零点 N0：{latest_zero:.1f} ({z_v:.3f} V)"

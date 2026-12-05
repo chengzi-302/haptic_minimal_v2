@@ -40,33 +40,129 @@ volatile uint16_t pwm_request_permille = 0;
 #endif
 
 #if HAPTIC_TORQUE_AUTO_ZERO && !HAPTIC_COMMISSIONED
-#define TORQUE_ZERO_SETTLE_MS 250U
+#define TORQUE_BOOT_SETTLE_MS 250U
+#define TORQUE_BOOT_TARE_TIMEOUT_MS 4000U
 #define TORQUE_ZERO_SAMPLES   32U
-volatile HAL_StatusTypeDef torque_tare_status = HAL_BUSY;
+volatile HAL_StatusTypeDef torque_tare_status = HAL_ERROR;
 
-static HAL_StatusTypeDef tare_unloaded_torque(void)
+static struct {
+    uint32_t started_ms;
+    uint32_t sum;
+    float startup_zero;
+    uint16_t min;
+    uint16_t max;
+    unsigned count;
+    bool active;
+    bool startup;
+    bool startup_zero_valid;
+    bool left_home;
+} torque_tare;
+
+static void reset_torque_tare_samples(void)
 {
-    uint32_t sum = 0;
-    HAL_Delay(TORQUE_ZERO_SETTLE_MS);
-    for (unsigned i = 0; i < TORQUE_ZERO_SAMPLES; ++i) {
-        TorqueSample sample;
-        HAL_StatusTypeDef status = Torque_Read(&sample);
-        if (status != HAL_OK) {
-            return status;
+    torque_tare.sum = 0;
+    torque_tare.min = UINT16_MAX;
+    torque_tare.max = 0;
+    torque_tare.count = 0;
+}
+
+static void start_torque_tare(uint32_t now, bool startup)
+{
+    torque_tare.started_ms = now;
+    reset_torque_tare_samples();
+    torque_tare.active = true;
+    torque_tare.startup = startup;
+    torque_tare_status = HAL_BUSY;
+}
+
+static void finish_torque_tare(HAL_StatusTypeDef status)
+{
+    torque_tare.active = false;
+    torque_tare_status = status;
+}
+
+static void collect_torque_tare(uint32_t now, const AngleSample *angle, bool angle_valid,
+                                uint16_t raw, bool torque_valid)
+{
+    bool pwm_is_zero = pwm_status == HAL_OK && active_pwm == 0;
+#if HAPTIC_BENCH_PWM_MAX_PERMILLE
+    pwm_is_zero = pwm_is_zero && pwm_request_permille == 0;
+#endif
+    if (!pwm_is_zero) {
+        torque_tare.left_home = false;
+        if (torque_tare.active) {
+            finish_torque_tare(HAL_ERROR);
         }
-        if (sample.raw_counts < HAPTIC_ADC_MIN_COUNT || sample.raw_counts > HAPTIC_ADC_MAX_COUNT) {
-            return HAL_ERROR;
-        }
-        sum += sample.raw_counts;
-        HAL_Delay(HAPTIC_SAMPLE_MS);
+        return;
     }
 
-    const float zero = (float)sum / TORQUE_ZERO_SAMPLES;
+    const bool startup = torque_tare.active && torque_tare.startup;
+    const float from_home = fabsf(angle->shaft_relative_deg);
+    if (startup) {
+        const uint32_t elapsed = now - torque_tare.started_ms;
+        if (elapsed >= TORQUE_BOOT_TARE_TIMEOUT_MS) {
+            finish_torque_tare(HAL_TIMEOUT);
+            return;
+        }
+        if (elapsed < TORQUE_BOOT_SETTLE_MS) {
+            return;
+        }
+        if (!torque_valid || !angle_valid || from_home > HAPTIC_TORQUE_TARE_HOME_BAND_DEG) {
+            reset_torque_tare_samples();
+            return;
+        }
+    } else {
+        if (!torque_tare.startup_zero_valid) {
+            return;
+        }
+        if (angle_valid && from_home >= HAPTIC_TORQUE_TARE_EXCURSION_DEG) {
+            torque_tare.left_home = true;
+        }
+        if (!torque_tare.left_home || !angle_valid || !torque_valid ||
+            from_home > HAPTIC_TORQUE_TARE_HOME_BAND_DEG ||
+            fabsf((float)raw - torque_tare.startup_zero) > HAPTIC_TORQUE_TARE_MAX_SHIFT_COUNTS ||
+            fabsf((float)raw - torque_zero_adc_counts) > HAPTIC_TORQUE_TARE_MAX_SHIFT_COUNTS) {
+            if (torque_tare.active) {
+                finish_torque_tare(HAL_ERROR);
+            }
+            return;
+        }
+        if (!torque_tare.active) {
+            start_torque_tare(now, false);
+        }
+    }
+    if (raw < torque_tare.min) {
+        torque_tare.min = raw;
+    }
+    if (raw > torque_tare.max) {
+        torque_tare.max = raw;
+    }
+    if ((unsigned)(torque_tare.max - torque_tare.min) > HAPTIC_TORQUE_TARE_MAX_SPAN_COUNTS) {
+        if (startup) {
+            reset_torque_tare_samples();
+        } else {
+            finish_torque_tare(HAL_ERROR);
+        }
+        return;
+    }
+    if (!startup && (uint32_t)(now - torque_tare.started_ms) < HAPTIC_TORQUE_TARE_RETURN_SETTLE_MS) {
+        return;
+    }
+    torque_tare.sum += raw;
+    if (++torque_tare.count < TORQUE_ZERO_SAMPLES) {
+        return;
+    }
+    const float zero = (float)torque_tare.sum / TORQUE_ZERO_SAMPLES;
     HAL_StatusTypeDef status = Torque_SetZeroCounts(zero);
     if (status == HAL_OK) {
         torque_zero_adc_counts = zero;
+        torque_tare.left_home = false;
+        if (startup) {
+            torque_tare.startup_zero = zero;
+            torque_tare.startup_zero_valid = true;
+        }
     }
-    return status;
+    finish_torque_tare(status);
 }
 #endif
 
@@ -130,7 +226,7 @@ static uint16_t encode_zero_adc_q4(void)
 {
     float zero = torque_zero_adc_counts;
 #if HAPTIC_TORQUE_AUTO_ZERO && !HAPTIC_COMMISSIONED
-    if (torque_tare_status != HAL_OK && zero == TORQUE_ZERO_ADC_COUNTS) {
+    if (!torque_tare.startup_zero_valid && zero == TORQUE_ZERO_ADC_COUNTS) {
         return (uint16_t)SENSOR_STREAM_ZERO_INVALID;
     }
 #endif
@@ -181,6 +277,11 @@ static void read_sensors(uint32_t *now, bool control_due)
                              angle_valid ? angle.shaft_relative_deg : NAN,
                              stream_raw,
                              encode_zero_adc_q4());
+    }
+#endif
+#if HAPTIC_TORQUE_AUTO_ZERO && !HAPTIC_COMMISSIONED
+    if (control_due) {
+        collect_torque_tare(*now, &angle, angle_valid, torque.raw_counts, torque_valid);
     }
 #endif
 }
@@ -434,9 +535,6 @@ bool ClosedLoop_Init(void)
     angle_ready = angle_status == HAL_OK;
     torque_status = Torque_Init();
     torque_ready = torque_status == HAL_OK;
-#if HAPTIC_TORQUE_AUTO_ZERO && !HAPTIC_COMMISSIONED
-    torque_tare_status = torque_ready ? tare_unloaded_torque() : torque_status;
-#endif
     if (HAPTIC_COMMISSIONED && torque_ready) {
         torque_nm_per_count = haptic_config.torque_nm_per_count;
         torque_zero_adc_counts = haptic_config.torque_zero;
@@ -456,6 +554,13 @@ bool ClosedLoop_Init(void)
 #endif
 #if HAPTIC_ENABLE_SENSOR_STREAM
     sensor_stream_status = SensorStream_Init();
+#endif
+#if HAPTIC_TORQUE_AUTO_ZERO && !HAPTIC_COMMISSIONED
+    if (torque_ready) {
+        start_torque_tare(HAL_GetTick(), true);
+    } else {
+        torque_tare_status = torque_status;
+    }
 #endif
     closed_loop_faults = ctrl.faults;
     return true;
