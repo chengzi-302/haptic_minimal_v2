@@ -23,6 +23,8 @@ WINDOW_SECONDS = 10
 HISTORY_SIZE = SAMPLE_HZ * WINDOW_SECONDS + 1
 PWM_REFRESH_INTERVAL = 0.10
 PWM_REPLY_TIMEOUT = 0.40
+PWM_RAMP_TARGET = 300  # 30.0%, in permille
+PWM_RAMP_SECONDS = 10.0
 TORQUE_COLOR = "#315fc1"
 ANGLE_COLOR = "#10796c"
 
@@ -99,6 +101,8 @@ class ScopeWindow(W.QWidget):
         self.pwm_applied = 0
         self.pwm_confirmed = None
         self.pwm_next_refresh = 0.0
+        self.pwm_ramp_active = False
+        self.pwm_ramp_started = None
         self.times = deque(maxlen=HISTORY_SIZE)
         self.torque = deque(maxlen=HISTORY_SIZE)
         self.filtered_torque = deque(maxlen=HISTORY_SIZE)
@@ -153,8 +157,10 @@ class ScopeWindow(W.QWidget):
 
         pwm_panel = W.QFrame()
         pwm_panel.setObjectName("panel")
-        pwm_bar = W.QHBoxLayout(pwm_panel)
-        pwm_bar.setContentsMargins(12, 8, 12, 8)
+        pwm_layout = W.QVBoxLayout(pwm_panel)
+        pwm_layout.setContentsMargins(12, 8, 12, 8)
+        pwm_bar = W.QHBoxLayout()
+        pwm_layout.addLayout(pwm_bar)
         self.pwm_input = W.QDoubleSpinBox()
         self.pwm_input.setDecimals(1)
         self.pwm_input.setSingleStep(0.1)
@@ -162,11 +168,12 @@ class ScopeWindow(W.QWidget):
         self.pwm_apply = W.QPushButton("应用")
         self.pwm_zero = W.QPushButton("归零")
         self.pwm_status = W.QLabel("未连接")
+        self.pwm_ramp_btn = W.QPushButton("10 秒升至 30%")
+        self.pwm_ramp_btn.setToolTip("板端确认归零后开始，达到 30% 后保持；点击「归零」停止")
         pwm_bar.addWidget(W.QLabel("台架 PWM（功率级断电）"))
         pwm_bar.addWidget(self.pwm_input)
         pwm_bar.addWidget(self.pwm_apply)
         pwm_bar.addWidget(self.pwm_zero)
-        pwm_bar.addWidget(self.pwm_status)
         pwm_bar.addStretch()
         self.adc_view = W.QCheckBox("ADC 码值曲线")
         self.adc_view.setToolTip("切换上方图表为 PC4 原始 ADC 码值 (0–4095)，直接观察模拟工作点与是否削顶")
@@ -175,6 +182,10 @@ class ScopeWindow(W.QWidget):
         self.filter_enabled.setChecked(True)
         self.filter_enabled.setToolTip("3 点中值与 15 Hz 低通，可切回原始力矩")
         pwm_bar.addWidget(self.filter_enabled)
+        ramp_bar = W.QHBoxLayout()
+        ramp_bar.addWidget(self.pwm_ramp_btn)
+        ramp_bar.addWidget(self.pwm_status, 1)
+        pwm_layout.addLayout(ramp_bar)
         root.addWidget(pwm_panel)
         self.notice = W.QLabel()
         self.notice.setWordWrap(True)
@@ -218,6 +229,7 @@ class ScopeWindow(W.QWidget):
         self.connect_btn.clicked.connect(self.toggle_connection)
         self.pwm_apply.clicked.connect(self.apply_pwm)
         self.pwm_zero.clicked.connect(self.zero_pwm)
+        self.pwm_ramp_btn.clicked.connect(self.start_pwm_ramp)
         self.adc_view.toggled.connect(self.view_mode_changed)
         self.filter_enabled.toggled.connect(self.refresh_curves)
         self.torque_zero_btn.clicked.connect(self.toggle_torque_zero)
@@ -249,10 +261,12 @@ class ScopeWindow(W.QWidget):
             (self.stream is not None or (idle and self.device.currentData() is not None))
         )
         pwm_ready = self.connected and self.pwm_limit > 0 and not self.stopping and not self.closing
-        self.pwm_input.setEnabled(pwm_ready)
+        manual_ready = pwm_ready and not self.pwm_ramp_active
+        self.pwm_input.setEnabled(manual_ready)
         applying = self.pwm_pending is not None and self.pwm_pending[1] != PWM_REFRESH
-        self.pwm_apply.setEnabled(pwm_ready and not applying)
+        self.pwm_apply.setEnabled(manual_ready and not applying)
         self.pwm_zero.setEnabled(pwm_ready)
+        self.pwm_ramp_btn.setEnabled(manual_ready and not applying and self.pwm_limit >= PWM_RAMP_TARGET)
         self.filter_enabled.setEnabled(not self.adc_view.isChecked())
         self.torque_zero_btn.setEnabled(
             self.connected and not self.stopping and not self.closing and not self.adc_view.isChecked()
@@ -274,8 +288,19 @@ class ScopeWindow(W.QWidget):
         self.send_pwm(round(self.pwm_input.value() * 10))
 
     def zero_pwm(self):
+        self.pwm_ramp_active = False
         self.pwm_input.setValue(0)
         self.apply_pwm()
+
+    def start_pwm_ramp(self):
+        if not self.pwm_ramp_btn.isEnabled():
+            return
+        self.message()
+        self.pwm_ramp_active = True
+        self.pwm_ramp_started = None
+        self.pwm_input.setValue(0)
+        self.pwm_status.setText("自动升 PWM：等待板端确认 0.0%…")
+        self.send_pwm(0)
 
     def probe_pwm(self):
         if self.connected and not self.stopping:
@@ -288,7 +313,8 @@ class ScopeWindow(W.QWidget):
         expected, request, deadline = self.pwm_pending
         if token != expected:
             return
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        if now >= deadline:
             self.poll_pwm()
             return
         self.pwm_pending = None
@@ -296,15 +322,32 @@ class ScopeWindow(W.QWidget):
             self.pwm_limit = value if 0 < value <= 1000 else 0
             self.pwm_input.setMaximum(self.pwm_limit / 10)
             self.pwm_status.setText("可手动输入" if self.pwm_limit else "固件未启用台架 PWM")
-        elif value == PWM_REJECTED or value > self.pwm_limit:
+        elif value == PWM_REJECTED or value > self.pwm_limit or (self.pwm_ramp_active and value != request):
             self.pwm_applied = 0
             self.pwm_confirmed = None
             self.pwm_status.setText("板端拒绝或已超时")
+            if self.pwm_ramp_active:
+                self.pwm_ramp_active = False
+                self.message("自动升 PWM 已停止：板端未确认请求的占空比。")
+                if request != 0:
+                    self.pwm_input.setValue(0)
+                    self.pwm_status.setText("等待归零确认…")
+                    self.send_pwm(0)
         else:
             self.pwm_applied = value
             self.pwm_confirmed = value
-            self.pwm_next_refresh = time.monotonic() + PWM_REFRESH_INTERVAL
-            self.pwm_status.setText(f"板端已应用 {value / 10:.1f}%")
+            self.pwm_next_refresh = now + PWM_REFRESH_INTERVAL
+            if self.pwm_ramp_active:
+                if self.pwm_ramp_started is None:
+                    self.pwm_ramp_started = now
+                self.pwm_input.setValue(value / 10)
+                if value == PWM_RAMP_TARGET:
+                    self.pwm_ramp_active = False
+                    self.pwm_status.setText("自动升 PWM 完成 · 保持 30.0%")
+                else:
+                    self.pwm_status.setText(f"自动升 PWM：板端已应用 {value / 10:.1f}%")
+            else:
+                self.pwm_status.setText(f"板端已应用 {value / 10:.1f}%")
         self.sync_controls()
 
     def poll_pwm(self):
@@ -314,6 +357,9 @@ class ScopeWindow(W.QWidget):
         if self.pwm_pending is not None:
             token, request, deadline = self.pwm_pending
             if now >= deadline:
+                if self.pwm_ramp_active:
+                    self.pwm_input.setValue(0)
+                    self.pwm_ramp_active = False
                 self.pwm_pending = None
                 self.pwm_applied = 0
                 self.pwm_confirmed = None
@@ -326,10 +372,18 @@ class ScopeWindow(W.QWidget):
                     self.pwm_status.setText("等待归零确认…")
                     self.send_pwm(0)
                 self.sync_controls()
-            elif request == PWM_REFRESH and now >= self.pwm_next_refresh:
-                # Retry only the current lease. The board rejects refresh after expiry.
-                self.stream.send_pwm(token, PWM_REFRESH)
-                self.pwm_next_refresh = now + PWM_REFRESH_INTERVAL
+            elif now >= self.pwm_next_refresh:
+                # Retry the same request and token without extending its deadline.
+                ramp_step_can_retry = self.pwm_ramp_active and now + PWM_REFRESH_INTERVAL < deadline
+                if request in (0, PWM_REFRESH) or ramp_step_can_retry:
+                    self.stream.send_pwm(token, request)
+                    self.pwm_next_refresh = now + PWM_REFRESH_INTERVAL
+        elif self.pwm_ramp_active and self.pwm_ramp_started is not None:
+            elapsed = now - self.pwm_ramp_started
+            if elapsed >= PWM_RAMP_SECONDS or now >= self.pwm_next_refresh:
+                duty = min(PWM_RAMP_TARGET, int(elapsed * (PWM_RAMP_TARGET / PWM_RAMP_SECONDS)))
+                if duty > self.pwm_applied:
+                    self.send_pwm(duty)
         elif self.pwm_applied and now >= self.pwm_next_refresh:
             self.send_pwm(PWM_REFRESH)
 
@@ -429,10 +483,15 @@ class ScopeWindow(W.QWidget):
     def stream_reconnecting(self, reason):
         if self.stopping or self.closing:
             return
+        self.pwm_ramp_active = False
         self.pwm_pending = None
+        self.pwm_applied = self.pwm_limit = 0
         self.pwm_confirmed = None
+        self.pwm_input.setValue(0)
+        self.pwm_status.setText("等待可写通道")
         self.message(reason)
         self.status.setText("重连蓝牙中…")
+        self.sync_controls()
 
     def stream_reconnected(self):
         if self.stopping or self.closing:
@@ -477,6 +536,7 @@ class ScopeWindow(W.QWidget):
         self.stream.deleteLater()
         self.stream = None
         self.connected = self.stopping = False
+        self.pwm_ramp_active = False
         self.pwm_pending = None
         self.pwm_applied = self.pwm_limit = 0
         self.pwm_confirmed = None

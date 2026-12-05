@@ -187,6 +187,8 @@ class StreamWorker(_Worker):
                             attempt = 0
                         await asyncio.sleep(0.05)
                 else:
+                    # Never replay a queued PWM command from a previous BLE connection.
+                    self._take_pwm()
                     self.pwm_available.emit()
                     response = "write-without-response" not in writer.properties
                     while not disconnected.is_set() and not self.isInterruptionRequested():
